@@ -1,0 +1,259 @@
+"""Source-Partitioned Attention (SPA) for Qwen-Image-Edit.
+
+The joint K/V on every gen attention layer in Qwen-Image-Edit is laid out
+along the sequence dim as ``[ txt | img_gen | img_cond ]`` with sizes
+``(txt_seq, gen_seq, cond_seq)``.  On every async (patch) step the Q side
+carries only the current patch's image tokens.  SPA splits the attention
+over the three K-segments, runs attention separately on each segment to
+obtain ``(O_b, LSE_b)`` partial outputs, caches them per
+``(patch, layer, source)``, and reuses cached partials whose refresh
+interval has not elapsed.  The three partials are merged via the LSE
+identity.
+"""
+from __future__ import annotations
+
+import math
+import torch
+from dataclasses import dataclass
+from typing import Optional, Tuple, List
+
+from asympipe.core.spa_attn import (
+    _attn_with_lse,
+    _merge_lse,
+    _merge_two_partials,
+)
+
+
+SOURCE_NAMES = ("txt", "img_gen", "img_cond")
+STATIC_SOURCES = ("txt", "img_cond")
+DYNAMIC_SOURCES = ("img_gen",)
+
+
+@dataclass
+class QwenSPAConfig:
+    enabled: bool = False
+    text_interval: int = 10 ** 9
+    cond_interval: int = 10 ** 9
+    gen_interval: int = 1
+    store_dtype: Optional[torch.dtype] = None
+    verbose: bool = False
+
+    def interval_of(self, name: str) -> int:
+        return {
+            "txt": int(self.text_interval),
+            "img_cond": int(self.cond_interval),
+            "img_gen": int(self.gen_interval),
+        }[name]
+
+
+class QwenSPAContext:
+    __slots__ = (
+        "cfg",
+        "patch_key",
+        "step_idx",
+        "txt_seq",
+        "gen_seq",
+        "cond_seq",
+        "module_cache",
+        "layer_idx",
+    )
+
+    def __init__(self):
+        self.cfg: Optional[QwenSPAConfig] = None
+        self.patch_key: int = 0
+        self.step_idx: int = 0
+        self.txt_seq: int = 0
+        self.gen_seq: int = 0
+        self.cond_seq: int = 0
+        self.module_cache = None
+        self.layer_idx: int = -1
+
+    def reset(self):
+        self.cfg = None
+        self.patch_key = 0
+        self.step_idx = 0
+        self.txt_seq = 0
+        self.gen_seq = 0
+        self.cond_seq = 0
+        self.module_cache = None
+        self.layer_idx = -1
+
+
+def _kv_slice_for(name: str, k_bhsd: torch.Tensor, v_bhsd: torch.Tensor,
+                  txt_seq: int, gen_seq: int, cond_seq: int
+                  ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Lazily slice K/V (in [B, H, S, D] layout) for the named source.
+
+    Joint sequence layout:  [ txt | img_gen | img_cond ]
+                            txt_seq, gen_seq, cond_seq.
+    """
+    if name == "txt":
+        return k_bhsd[:, :, :txt_seq, :], v_bhsd[:, :, :txt_seq, :]
+    if name == "img_gen":
+        s = txt_seq
+        e = txt_seq + gen_seq
+        return k_bhsd[:, :, s:e, :], v_bhsd[:, :, s:e, :]
+    if name == "img_cond":
+        s = txt_seq + gen_seq
+        e = s + cond_seq
+        return k_bhsd[:, :, s:e, :], v_bhsd[:, :, s:e, :]
+    raise KeyError(name)
+
+
+def _need_recompute(entry: dict, step_idx: int, interval: int) -> bool:
+    if entry["data"] is None:
+        return True
+    if interval <= 1:
+        return True
+    return (step_idx - entry["last_step"]) >= interval
+
+
+def spa_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    ctx: QwenSPAContext,
+    scale: Optional[float] = None,
+) -> torch.Tensor:
+    """3-source SPA gen-side attention for Qwen.
+
+    Returns:
+        out: [B, Nq, H, D] in q.dtype, equivalent to
+             dispatch_attention_fn(q, k, v) modulo cached-source staleness.
+    """
+    cfg = ctx.cfg
+    assert cfg is not None and cfg.enabled, "spa_attention called without enabled cfg"
+
+    q_bhsd = q.transpose(1, 2).contiguous()
+    k_bhsd = k.transpose(1, 2)
+    v_bhsd = v.transpose(1, 2)
+    B, H, Nq, D = q_bhsd.shape
+
+    if scale is None:
+        scale = 1.0 / math.sqrt(D)
+
+    txt_seq = int(ctx.txt_seq)
+    gen_seq = int(ctx.gen_seq)
+    cond_seq = int(ctx.cond_seq)
+    full_kv_len = k_bhsd.shape[2]
+    expected = txt_seq + gen_seq + cond_seq
+    if full_kv_len != expected:
+        raise RuntimeError(
+            f"[Qwen-SPA] KV layout mismatch: full_kv_len={full_kv_len} "
+            f"!= txt({txt_seq})+gen({gen_seq})+cond({cond_seq})={expected}.")
+
+    streams = ctx.module_cache
+    if streams is None:
+        ctx.module_cache = {}
+        streams = ctx.module_cache
+    pkey = (int(ctx.patch_key), int(Nq))
+    stream = streams.get(pkey)
+    if stream is None:
+        stream = {
+            "entries": {n: {"data": None, "last_step": -(10 ** 9)}
+                        for n in SOURCE_NAMES},
+            "static_merged": None,
+        }
+        streams[pkey] = stream
+    entries = stream["entries"]
+
+    step_idx = int(ctx.step_idx)
+    store_dtype = cfg.store_dtype or v_bhsd.dtype
+
+    dbg_compute: List[str] = []
+    dbg_reuse: List[str] = []
+
+    static_expired = [
+        n for n in STATIC_SOURCES
+        if _need_recompute(entries[n], step_idx, cfg.interval_of(n))
+    ]
+    static_cached_valid = (stream["static_merged"] is not None
+                           and len(static_expired) == 0)
+
+    if not static_cached_valid:
+        for name in STATIC_SOURCES:
+            entry = entries[name]
+            if name in static_expired or entry["data"] is None:
+                k_b, v_b = _kv_slice_for(name, k_bhsd, v_bhsd,
+                                         txt_seq, gen_seq, cond_seq)
+                k_b = k_b.contiguous()
+                v_b = v_b.contiguous()
+                o_b, lse_b = _attn_with_lse(q_bhsd, k_b, v_b, scale)
+                entry["data"] = (o_b.detach().to(store_dtype),
+                                 lse_b.detach().to(torch.float32))
+                entry["last_step"] = step_idx
+                dbg_compute.append(name)
+            else:
+                dbg_reuse.append(name)
+
+        outs, lses = [], []
+        for name in STATIC_SOURCES:
+            o_e, l_e = entries[name]["data"]
+            if o_e.device != q_bhsd.device:
+                o_e = o_e.to(q_bhsd.device)
+                l_e = l_e.to(q_bhsd.device)
+                entries[name]["data"] = (o_e, l_e)
+            outs.append(o_e)
+            lses.append(l_e)
+        if len(outs) == 1:
+            O_static = outs[0]
+            LSE_static = lses[0]
+        else:
+            O_static, LSE_static = _merge_two_partials(
+                outs[0], lses[0], outs[1], lses[1])
+        stream["static_merged"] = (O_static.detach().to(store_dtype),
+                                   LSE_static.detach().to(torch.float32))
+    else:
+        dbg_reuse.extend(STATIC_SOURCES)
+
+    O_static, LSE_static = stream["static_merged"]
+    if O_static.device != q_bhsd.device:
+        O_static = O_static.to(q_bhsd.device)
+        LSE_static = LSE_static.to(q_bhsd.device)
+        stream["static_merged"] = (O_static, LSE_static)
+
+    outs_to_merge: List[torch.Tensor] = [O_static]
+    lses_to_merge: List[torch.Tensor] = [LSE_static]
+    for name in DYNAMIC_SOURCES:
+        entry = entries[name]
+        interval = cfg.interval_of(name)
+        if _need_recompute(entry, step_idx, interval):
+            k_b, v_b = _kv_slice_for(name, k_bhsd, v_bhsd,
+                                     txt_seq, gen_seq, cond_seq)
+            k_b = k_b.contiguous()
+            v_b = v_b.contiguous()
+            o_b, lse_b = _attn_with_lse(q_bhsd, k_b, v_b, scale)
+            entry["data"] = (o_b.detach().to(store_dtype),
+                             lse_b.detach().to(torch.float32))
+            entry["last_step"] = step_idx
+            o_use, lse_use = entry["data"]
+            dbg_compute.append(name)
+        else:
+            o_use, lse_use = entry["data"]
+            dbg_reuse.append(name)
+        if o_use.device != q_bhsd.device:
+            o_use = o_use.to(q_bhsd.device)
+            lse_use = lse_use.to(q_bhsd.device)
+            entry["data"] = (o_use, lse_use)
+        outs_to_merge.append(o_use)
+        lses_to_merge.append(lse_use)
+
+    if len(outs_to_merge) == 1:
+        out_bhsd = outs_to_merge[0]
+    else:
+        out_bhsd, _ = _merge_lse(outs_to_merge, lses_to_merge)
+
+    if cfg.verbose and ctx.layer_idx == 0 and ctx.patch_key == 0:
+        pass
+
+    return out_bhsd.transpose(1, 2).contiguous().to(q.dtype)
+
+
+def ensure_module_cache(attn_module) -> dict:
+    """Lazily attach `attn._spa_cache_qwen = {}` and return the dict."""
+    cache = getattr(attn_module, "_spa_cache_qwen", None)
+    if cache is None:
+        cache = {}
+        attn_module._spa_cache_qwen = cache
+    return cache
