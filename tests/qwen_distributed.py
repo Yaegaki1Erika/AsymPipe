@@ -147,22 +147,18 @@ with tempfile.TemporaryDirectory() as td:
             torch.arange(pred.shape[1]) % 2
         ).float()
         orig_block = qw.run_local_blocks_cold_skip
-        misses = []
+        compact_receives = 0
 
-        def count_miss(*a, **kw):
-            layer = a[1]
-            idx = kw["edit_idx_in_patch"]
-            if (
-                rank == 1
-                and idx is not None
-                and 0 < idx.numel() < a[3].shape[1]
-                and not kw["is_refresh_step"]
-                and (layer, kw["patch_idx"]) not in kw["cache"].block_output
-            ):
-                misses.append((sample, kw["patch_idx"]))
+        def check_compact(*a, **kw):
+            global compact_receives
+            if kw["compact_input"]:
+                compact_receives += 1
+                idx = kw["edit_idx_in_patch"]
+                assert a[3].shape[1] == idx.numel() == 16
+                assert (a[2] - 1, kw["patch_idx"]) in kw["cache"].block_output
             return orig_block(*a, **kw)
 
-        qw.run_local_blocks_cold_skip = count_miss
+        qw.run_local_blocks_cold_skip = check_compact
     with (
         patch.object(Pipe, "from_pretrained", return_value=m),
         patch.object(qw, "install_asympipe_processor", install),
@@ -179,8 +175,9 @@ if rank == 0:
     )
 if rank == 1:
     if stress:
-        assert not misses, misses
-        print("PASS: all compact receives have a block cache", flush=True)
+        if not int(os.environ.get("QWEN_DISABLE_SUBSET_COMM", "0")):
+            assert compact_receives > 0
+        print("PASS: compact receives use cached stage outputs", flush=True)
     else:
         assert len(snapshots) == 28 * 4, len(snapshots)
         x = torch.stack(snapshots).float().reshape(28, 2, 2, -1)

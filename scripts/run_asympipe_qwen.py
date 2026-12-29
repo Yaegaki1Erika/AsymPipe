@@ -157,12 +157,30 @@ class QwenKVCache:
         return k, v
 
     def save(self, layer_idx: int, *, txt_k, txt_v, img_k, img_v):
+        """Keep the warmup attention buffers and update their views in place."""
+        joint_k = torch.cat((txt_k, img_k), dim=1)
+        joint_v = torch.cat((txt_v, img_v), dim=1)
+        n = txt_k.shape[1]
+        k, v = joint_k.detach(), joint_v.detach()
         self.entries[layer_idx] = {
-            "txt_k": txt_k.detach(),
-            "txt_v": txt_v.detach(),
-            "img_k": img_k.detach(),
-            "img_v": img_v.detach(),
+            "joint_k": k, "joint_v": v,
+            "txt_k": k[:, :n], "txt_v": v[:, :n],
+            "img_k": k[:, n:], "img_v": v[:, n:],
         }
+        return joint_k, joint_v
+
+    def refresh_text(self, layer_idx: int, txt_k, txt_v):
+        """Refresh only the prefix, preserving the image cache across steps."""
+        entry = self.entries[layer_idx]
+        if (entry["txt_k"].shape != txt_k.shape
+                or entry["txt_v"].shape != txt_v.shape
+                or entry["txt_k"].dtype != txt_k.dtype
+                or entry["txt_v"].dtype != txt_v.dtype):
+            return self.save(layer_idx, txt_k=txt_k, txt_v=txt_v,
+                             img_k=entry["img_k"], img_v=entry["img_v"])
+        entry["txt_k"].copy_(txt_k.detach())
+        entry["txt_v"].copy_(txt_v.detach())
+        return entry["joint_k"], entry["joint_v"]
 
     def set_kv_refresh_step(self, is_refresh_step: bool):
         """Tell refresh_frozen whether this async step may update img K/V.
@@ -183,16 +201,8 @@ class QwenKVCache:
             entry = self.entries[layer_idx]
             if entry is None:
                 return
-            img_k = entry["img_k"].clone()
-            img_v = entry["img_v"].clone()
-            img_k[:, patch_slice] = img_k_patch.detach()
-            img_v[:, patch_slice] = img_v_patch.detach()
-            self.entries[layer_idx] = {
-                "txt_k": entry["txt_k"],
-                "txt_v": entry["txt_v"],
-                "img_k": img_k,
-                "img_v": img_v,
-            }
+            entry["img_k"][:, patch_slice].copy_(img_k_patch.detach())
+            entry["img_v"][:, patch_slice].copy_(img_v_patch.detach())
             return
 
         self.pending_img_patches[layer_idx].append(
@@ -238,10 +248,8 @@ class QwenKVCache:
                 continue
             for name in ("img_k", "img_v"):
                 x = entry[name]
-                reordered = x[:, :n].index_select(1, order)
-                if x.shape[1] > n:
-                    reordered = torch.cat((reordered, x[:, n:]), dim=1)
-                entry[name] = reordered
+                generated = x[:, :n]
+                generated.copy_(generated.index_select(1, order))
         self.invalidate_partials()
 
     def clear(self):
@@ -320,7 +328,17 @@ class AsymPipeQwenAttnProcessor:
             img_k_cache = stale["img_k"]
             img_v_cache = stale["img_v"]
 
-            if _disable_viewcat:
+            if not _disable_viewcat and cache.update_mode == "asympipe":
+                # The next patch sees these rows immediately. Other update
+                # modes must keep reading the step-start image snapshot.
+                if q_abs_idx is None:
+                    cache.record_pending_patch(layer_idx, patch_slice,
+                                               img_key_fresh, img_value)
+                else:
+                    img_k_cache.index_copy_(1, q_abs_idx, img_key_fresh.detach())
+                    img_v_cache.index_copy_(1, q_abs_idx, img_value.detach())
+                joint_key, joint_value = stale["joint_k"], stale["joint_v"]
+            elif _disable_viewcat:
                 full_img_k = img_k_cache.clone()
                 full_img_v = img_v_cache.clone()
                 if q_abs_idx is None:
@@ -377,9 +395,8 @@ class AsymPipeQwenAttnProcessor:
                         k_patch = joint_key[:, _off_fresh:_off_post]
                         v_patch = joint_value[:, _off_fresh:_off_post]
                         # Deferred entries must outlive the reusable scratch.
-                        if cache.update_mode != "asympipe":
-                            k_patch, v_patch = k_patch.clone(), v_patch.clone()
-                        cache.record_pending_patch(layer_idx, patch_slice, k_patch, v_patch)
+                        cache.record_pending_patch(layer_idx, patch_slice,
+                                                   k_patch.clone(), v_patch.clone())
                 if patch_slice.stop < _full_img_seq:
                     joint_key[:, _off_post:].copy_(
                         img_k_cache[:, patch_slice.stop:])
@@ -448,13 +465,14 @@ class AsymPipeQwenAttnProcessor:
             txt_key   = apply_rotary_emb_qwen(txt_key,   txt_freqs, use_real=False)
 
         if cache is not None and layer_idx >= 0:
-            cache.save(
+            joint_key, joint_value = cache.save(
                 layer_idx,
                 txt_k=txt_key, txt_v=txt_value,
                 img_k=img_key, img_v=img_value,
             )
-        joint_key   = torch.cat([txt_key,   img_key],   dim=1)
-        joint_value = torch.cat([txt_value, img_value], dim=1)
+        else:
+            joint_key = torch.cat([txt_key, img_key], dim=1)
+            joint_value = torch.cat([txt_value, img_value], dim=1)
         joint_query = torch.cat([txt_query, img_query], dim=1)
 
         joint_hidden_states = dispatch_attention_fn(
@@ -514,6 +532,7 @@ def _pf_block_forward(
     temb,
     image_rotary_emb=None,
     joint_attention_kwargs=None,
+    img_mod_cache=None,
 ):
     """Drop-in replacement for QwenImageTransformerBlock.forward.
 
@@ -527,7 +546,14 @@ def _pf_block_forward(
     """
     patched = bool(getattr(self.attn, "_pf_patched_mode", False))
 
-    img_mod_params = self.img_mod(temb)
+    if patched and img_mod_cache is not None:
+        # All patches of this forward share the same timestep embedding.
+        layer = self.attn._pf_layer_idx
+        if layer not in img_mod_cache:
+            img_mod_cache[layer] = self.img_mod(temb)
+        img_mod_params = img_mod_cache[layer]
+    else:
+        img_mod_params = self.img_mod(temb)
     img_mod1, img_mod2 = img_mod_params.chunk(2, dim=-1)
 
     img_normed = self.img_norm1(hidden_states)
@@ -629,8 +655,7 @@ def text_only_block_update(block, encoder_hidden_states, temb, image_rotary_emb,
         joint_key   = txt_key
         joint_value = txt_value
     else:
-        joint_key   = torch.cat([txt_key,   stale["img_k"]], dim=1)
-        joint_value = torch.cat([txt_value, stale["img_v"]], dim=1)
+        joint_key, joint_value = cache.refresh_text(layer_idx, txt_key, txt_value)
     joint_hidden = dispatch_attention_fn(
         txt_query, joint_key, joint_value,
         attn_mask=None, dropout_p=0.0, is_causal=False,
@@ -648,12 +673,9 @@ def text_only_block_update(block, encoder_hidden_states, temb, image_rotary_emb,
     if encoder_hidden_states.dtype == torch.float16:
         encoder_hidden_states = encoder_hidden_states.clip(-65504, 65504)
 
-    cache.save(
-        layer_idx,
-        txt_k=txt_key, txt_v=txt_value,
-        img_k=stale["img_k"] if stale is not None else torch.zeros_like(txt_key),
-        img_v=stale["img_v"] if stale is not None else torch.zeros_like(txt_value),
-    )
+    if stale is None:
+        cache.save(layer_idx, txt_k=txt_key, txt_v=txt_value,
+                   img_k=torch.zeros_like(txt_key), img_v=torch.zeros_like(txt_value))
 
     return encoder_hidden_states
 
@@ -750,90 +772,58 @@ def run_local_blocks_cold_skip(transformer, layer_start, layer_end,
                                 cache, patch_idx, patch_slice,
                                 edit_idx_in_patch,
                                 is_refresh_step,
-                                attention_kwargs=None):
-    """Cold-skip variant of run_local_blocks.
+                                attention_kwargs=None, img_mod_cache=None,
+                                compact_input=False, compact_output=False):
+    """Run the local stage on full patches or just the active rows.
 
-    On refresh steps OR when the block-output cache is unpopulated, runs each
-    block on the full patch and writes the result into the per-block cache.
-    On non-refresh steps with populated cache, only runs each block on the
-    edit tokens; cold tokens keep their previously cached block output and
-    are merged back into a full patch-sized hidden_states at each layer.
-
-    Args:
-      cache                 : QwenKVCache (block_output dict used)
-      patch_idx             : int — index into the patch list (for cache key)
-      patch_slice           : slice on the GEN token sequence
-      edit_idx_in_patch     : LongTensor[int] of indices (0..patch_len-1)
-                              marking which rows are edit within this patch.
-                              Empty tensor → everything is cold (still do
-                              full compute on refresh step).
-      is_refresh_step       : if True, recompute full patch at every layer.
-
-    Returns:
-      (hidden_states_full, encoder_hidden_states) — hidden_states_full has
-      patch-sized length (cold rows reused from cache).
+    All blocks use the same edit indices. Only the stage output needs cold
+    rows for projection or full-patch transfers. Each layer still has its
+    own K/V and attention cache.
     """
-    img_freqs_full, txt_freqs = image_rotary_emb
-    img_freqs_patch = img_freqs_full[patch_slice]
-    if edit_idx_in_patch is not None and edit_idx_in_patch.numel() > 0:
-        img_freqs_edit = img_freqs_patch[edit_idx_in_patch]
-    else:
-        img_freqs_edit = None
-    rope_full = (img_freqs_patch, txt_freqs)
-    rope_edit = (img_freqs_edit, txt_freqs) if img_freqs_edit is not None else None
+    key = (layer_end - 1, patch_idx)
+    cached = cache.block_output.get(key)
+    use_subset = not is_refresh_step and edit_idx_in_patch is not None and cached is not None
+    if (compact_input or compact_output) and not use_subset:
+        raise RuntimeError("Compact transfer requires a cached stage output")
 
+    img_freqs, txt_freqs = image_rotary_emb
+    patch_freqs = img_freqs[patch_slice]
+    q_abs_idx = None
+    if use_subset:
+        if compact_input and hidden_states.shape[1] != edit_idx_in_patch.numel():
+            raise RuntimeError("Compact input length does not match edit indices")
+        if not edit_idx_in_patch.numel():
+            return (cached[:, :0] if compact_output else cached), encoder_hidden_states
+        if not compact_input:
+            hidden_states = hidden_states[:, edit_idx_in_patch, :].contiguous()
+        q_abs_idx = patch_slice.start + edit_idx_in_patch
+        patch_freqs = patch_freqs[edit_idx_in_patch]
+
+    rope = (patch_freqs, txt_freqs)
     attention_kwargs = attention_kwargs or {}
-
     for i in range(layer_start, layer_end):
         block = transformer.transformer_blocks[i]
-        key = (i, patch_idx)
-        has_cached = key in cache.block_output
-        if (not is_refresh_step and has_cached and edit_idx_in_patch is not None
-                and edit_idx_in_patch.numel() == 0):
-            hidden_states = cache.block_output[key]
-            continue
-        use_subset = (not is_refresh_step) and has_cached and (
-            edit_idx_in_patch is not None and edit_idx_in_patch.numel() > 0
+        block.attn._pf_patch_img_slice_q = q_abs_idx
+        _, hidden_states = block(
+            hidden_states=hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            encoder_hidden_states_mask=encoder_hidden_states_mask,
+            temb=temb,
+            image_rotary_emb=rope,
+            joint_attention_kwargs=attention_kwargs,
+            img_mod_cache=img_mod_cache,
         )
+        block.attn._pf_patch_img_slice_q = None
 
-        if use_subset:
-            hs_subset = hidden_states[:, edit_idx_in_patch, :].contiguous()
-            block.attn._pf_patch_img_slice_q = _compose_patch_edit_slice(
-                patch_slice, edit_idx_in_patch,
-            )
-            _, hs_new = block(
-                hidden_states=hs_subset,
-                encoder_hidden_states=encoder_hidden_states,
-                encoder_hidden_states_mask=encoder_hidden_states_mask,
-                temb=temb,
-                image_rotary_emb=rope_edit,
-                joint_attention_kwargs=attention_kwargs,
-            )
-            block.attn._pf_patch_img_slice_q = None
-            cache.block_output[key][:, edit_idx_in_patch, :] = hs_new
-            hidden_states = cache.block_output[key]
-        else:
-            block.attn._pf_patch_img_slice_q = None
-            _, hs_new = block(
-                hidden_states=hidden_states,
-                encoder_hidden_states=encoder_hidden_states,
-                encoder_hidden_states_mask=encoder_hidden_states_mask,
-                temb=temb,
-                image_rotary_emb=rope_full,
-                joint_attention_kwargs=attention_kwargs,
-            )
-            cache.block_output[key] = hs_new.detach()
-            hidden_states = hs_new
-
+    if use_subset:
+        cached[:, edit_idx_in_patch, :] = hidden_states
+        if not compact_output:
+            hidden_states = cached
+    else:
+        # A stage with no local blocks may be forwarding a reusable receive buffer.
+        output = hidden_states.detach()
+        cache.block_output[key] = output if layer_start < layer_end else output.clone()
     return hidden_states, encoder_hidden_states
-
-
-def _compose_patch_edit_slice(patch_slice, edit_idx_in_patch):
-    """Turn (patch_slice, edit_idx_in_patch) into an absolute LongTensor of
-    token indices on the full image grid. Used by the attention processor's
-    patched path to slice img_freqs for fresh img K.
-    """
-    return patch_slice.start + edit_idx_in_patch
 
 
 def _bcast_tensor(t: torch.Tensor | None, src: int, device):
@@ -1473,6 +1463,20 @@ def main():
         _oc = int(transformer.config.out_channels or transformer.config.in_channels)
         proj_out_channels = _ps * _ps * _oc
 
+        def finish_prediction(positive, negative):
+            """Send one prediction per step after both branches reach the last stage."""
+            if is_last:
+                prediction = combine_cfg(positive, negative, args.cfg) if do_true_cfg else positive
+                if is_first:
+                    return prediction
+                dist.send(prediction.contiguous(), dst=0)
+            elif is_first:
+                prediction = torch.empty(B, latents_img_seq_len, proj_out_channels,
+                                         device=device, dtype=hs_dtype)
+                dist.recv(prediction, src=world_size - 1)
+                return prediction
+            return None
+
         def one_sync_forward(lat, embeds, mask, txt_seq_lens_list, ts_step,
                              txt_seq_len_fixed: int, *, cache: QwenKVCache):
             """Phase-A sync forward across all ranks.
@@ -1482,9 +1486,8 @@ def main():
                 broadcast inputs (they're deterministic and the modules are cheap).
               - Rank 0 runs its local blocks, then dist.send (hs, ehs) to rank 1.
               - Middle rank i: dist.recv from i-1, run local blocks, dist.send to i+1.
-              - Last rank: dist.recv, run local blocks, norm_out+proj_out →
-                noise_pred, dist.send noise_pred to rank 0.
-              - Rank 0: dist.recv noise_pred.
+              - Last rank projects the branch output locally. Upstream ranks
+                can start the next branch without waiting for a return message.
 
             Fixed shapes (same on every rank):
               hs          : [B, full_img_seq_len, inner_dim]              bf16
@@ -1536,14 +1539,7 @@ def main():
 
                 if is_last:
                     out = last_rank_project(transformer, hs, temb)
-                    noise_pred = out[:, : lat.size(1)].contiguous()
-                    dist.send(noise_pred, dst=0)
-                    return noise_pred
-                if is_first:
-                    np_buf = torch.empty(B, lat.shape[1], proj_out_channels,
-                                         device=device, dtype=hs_dtype)
-                    dist.recv(np_buf, src=world_size - 1)
-                    return np_buf
+                    return out[:, : lat.size(1)].contiguous()
                 return None
             else:
                 hs, ehs = run_local_blocks(transformer, layer_start, layer_end,
@@ -1554,32 +1550,8 @@ def main():
         def one_async_forward(lat, embeds, mask, txt_seq_lens_list, ts_step,
                               txt_seq_len_fixed: int, patches: list,
                               *, cache: QwenKVCache, step_i: int | None = None):
-            """Phase-B async patch pipeline — virtual-time schedule.
-
-            The naive "serial patch loop" (for p in patches: full ring walk) is
-            the WRONG schedule: it leaves N-1 ranks idle while patch p travels,
-            and ends up slower than Stage A because it has M×(N-1) comm hops
-            instead of (N-1). This version runs the real AsymPipe pipeline:
-
-            Virtual time schedule:
-              At virtual time t, rank i processes patch (t - i) if that's in
-              [0, M).  This means:
-                - at t=0, only rank 0 works (patch 0)
-                - at t=1, rank 0 on patch 1, rank 1 on patch 0
-                - at t=7 (world_size-1), all 8 ranks busy — steady state
-                - at t=M+N-2, only rank N-1 works (patch M-1)
-              Total virtual time steps = M + N - 1.
-
-            The pipeline has a warmup bubble (t<N-1, not all ranks busy) and a
-            drain bubble (t>=M, ranks start going idle). Steady-state useful work
-            = M-N+1 time units; total = M+N-1. For M=N=8, utilization = 9/15 ≈ 60%.
-
-            Comm: all NCCL send/recv are enqueued to the rank's GPU stream and
-            return immediately at the Python level. GPU-level dependency graph
-            handles actual data transfer + synchronization. Per-patch buffers
-            are pre-allocated so there's no per-iteration allocation.
-            """
-            nonlocal patch_edit_idx_cache, _patch_edit_cache_key
+            """Process patches in order, overlapping the next receive with local work."""
+            nonlocal patch_edit_idx_cache, _patch_edit_cache_key, recv_storage
             bind_branch(cache)
             # The first async step after middle sync has no cached block outputs.
             force_refresh = step_i is not None and step_i - 1 in middle_full_steps
@@ -1653,15 +1625,12 @@ def main():
                                                  cache, layer_idx)
 
             num_patches = len(patches)
+            img_mod_cache = {}
 
-            _disable_subset_comm = bool(int(os.environ.get("QWEN_DISABLE_SUBSET_COMM", "0")))
-            if cold_skip_enabled and step_i is not None and edit_mask_global is not None:
-                async_step_id = step_i - warmup_steps
-                step_is_subset_comm = not force_refresh and (async_step_id % cold_interval != 0)
-            else:
-                step_is_subset_comm = False
-            if _disable_subset_comm:
-                step_is_subset_comm = False
+            is_refresh_step = (edit_mask_global is None or txt_refresh_this_step)
+            cache.set_kv_refresh_step(is_refresh_step)
+            subset_comm = (not is_refresh_step
+                           and not int(os.environ.get("QWEN_DISABLE_SUBSET_COMM", "0")))
 
             if cold_skip_enabled and edit_mask_global is not None:
                 nonlocal_patches = patches
@@ -1684,184 +1653,63 @@ def main():
                 patch_edit_idx = [None] * len(patches)
                 patch_edit_counts = [0] * len(patches)
 
-            if step_is_subset_comm and min(patch_edit_counts) == 0:
-                step_is_subset_comm = False
-
-            _buf_patches_id = id(patches)
+            # Reserve one contiguous slot per patch. Compact receives use
+            # only the prefix and stay contiguous even with multiple images.
+            compact = [subset_comm and n > 0 for n in patch_edit_counts]
             if not is_first:
-                if step_is_subset_comm:
-                    _want_key = ("subset", _buf_patches_id, tuple(patch_edit_counts))
-                    if _recv_bufs_cache.get("key") != _want_key:
-                        recv_hs_bufs = [
-                            torch.empty(B, max(1, patch_edit_counts[i]), inner_dim,
-                                        device=device, dtype=hs_dtype)
-                            for i, s in enumerate(patches)
-                        ]
-                        _recv_bufs_cache["key"] = _want_key
-                        _recv_bufs_cache["bufs"] = recv_hs_bufs
-                    else:
-                        recv_hs_bufs = _recv_bufs_cache["bufs"]
-                else:
-                    _want_key = ("full", _buf_patches_id, None)
-                    if _recv_bufs_cache.get("key") != _want_key:
-                        recv_hs_bufs = [
-                            torch.empty(B, s.stop - s.start, inner_dim,
-                                        device=device, dtype=hs_dtype)
-                            for s in patches
-                        ]
-                        _recv_bufs_cache["key"] = _want_key
-                        _recv_bufs_cache["bufs"] = recv_hs_bufs
-                    else:
-                        recv_hs_bufs = _recv_bufs_cache["bufs"]
-            if is_first:
-                _want_key = ("np", _buf_patches_id, None)
-                if _np_bufs_cache.get("key") != _want_key:
-                    np_bufs = [
-                        torch.empty(B, s.stop - s.start, proj_out_channels,
-                                    device=device, dtype=hs_dtype)
-                        for s in patches
-                    ]
-                    _np_bufs_cache["key"] = _want_key
-                    _np_bufs_cache["bufs"] = np_bufs
-                else:
-                    np_bufs = _np_bufs_cache["bufs"]
-
-            if world_size == 1:
-                np_bufs = []
-                for p_idx, p_slice in enumerate(patches):
-                    if spa_ctx is not None:
-                        spa_ctx.patch_key = p_idx
-                    set_patched_mode(transformer, True, p_slice)
-                    hs_p = hs_full_embedded[:, p_slice, :].contiguous()
-                    if cold_skip_enabled and edit_mask_global is not None:
-                        edit_idx_in_patch = patch_edit_idx[p_idx]
-                        async_step_id = step_i - warmup_steps
-                        is_refresh_step = force_refresh or (async_step_id % cold_interval == 0)
-                    else:
-                        edit_idx_in_patch = None
-                        is_refresh_step = True
-                    cache.set_kv_refresh_step(is_refresh_step)
-                    hs_p, _ = run_local_blocks_cold_skip(
-                        transformer, layer_start, layer_end,
-                        hs_p, ehs, mask, temb, rope,
-                        cache=cache, patch_idx=p_idx,
-                        patch_slice=p_slice,
-                        edit_idx_in_patch=edit_idx_in_patch,
-                        is_refresh_step=is_refresh_step,
-                    )
-                    out = last_rank_project(transformer, hs_p, temb)
-                    np_bufs.append(out.contiguous())
-
-                set_patched_mode(transformer, False, None)
-                cache.commit_pending()
-                noise_pred = torch.zeros(B, lat.shape[1], proj_out_channels,
-                                         device=device, dtype=hs_dtype)
-                for p_slice, np_p in zip(patches, np_bufs):
-                    noise_pred[:, p_slice, :] = np_p
-                return noise_pred
-
-            pending_hs = None
-            pending_sends = []
-            send_keepalive = []
-
-            if world_size > 1 and not is_first:
+                if recv_storage is None:
+                    recv_storage = torch.empty(B * latents_img_seq_len, inner_dim,
+                                               device=device, dtype=hs_dtype)
+                recv_hs_bufs = []
+                for i, part in enumerate(patches):
+                    length = patch_edit_counts[i] if compact[i] else part.stop - part.start
+                    offset = B * part.start
+                    buf = recv_storage.narrow(0, offset, B * length)
+                    recv_hs_bufs.append(buf.view(B, length, inner_dim))
                 pending_hs = dist.irecv(recv_hs_bufs[0], src=rank - 1)
 
-            T = num_patches + world_size - 1 if world_size > 1 else num_patches
+            predictions = []
+            pending_sends = []
+            for i, part in enumerate(patches):
+                set_patched_mode(transformer, True, part)
+                if spa_ctx is not None:
+                    spa_ctx.patch_key = i
 
-            for t in range(T):
-                my_patch = t - rank
+                if is_first:
+                    hs_p = hs_full_embedded[:, part, :].contiguous()
+                else:
+                    pending_hs.wait()
+                    hs_p = recv_hs_bufs[i]
+                    if i + 1 < num_patches:
+                        pending_hs = dist.irecv(recv_hs_bufs[i + 1], src=rank - 1)
 
-                if 0 <= my_patch < num_patches:
-                    p_slice = patches[my_patch]
-                    set_patched_mode(transformer, True, p_slice)
-                    if spa_ctx is not None:
-                        spa_ctx.patch_key = int(my_patch)
+                hs_p, _ = run_local_blocks_cold_skip(
+                    transformer, layer_start, layer_end,
+                    hs_p, ehs, mask, temb, rope,
+                    cache=cache, patch_idx=i, patch_slice=part,
+                    edit_idx_in_patch=patch_edit_idx[i],
+                    is_refresh_step=is_refresh_step,
+                    img_mod_cache=img_mod_cache,
+                    compact_input=compact[i] and not is_first,
+                    compact_output=compact[i] and not is_last,
+                )
+                if is_last:
+                    predictions.append(last_rank_project(transformer, hs_p, temb))
+                else:
+                    send_buf = hs_p.contiguous()
+                    pending_sends.append((dist.isend(send_buf, dst=rank + 1), send_buf))
 
-                    if is_first:
-                        hs_p = hs_full_embedded[:, p_slice, :].contiguous()
-                    else:
-                        pending_hs.wait()
-                        hs_recv = recv_hs_bufs[my_patch]
-                        if my_patch + 1 < num_patches:
-                            pending_hs = dist.irecv(
-                                recv_hs_bufs[my_patch + 1], src=rank - 1,
-                            )
-                        else:
-                            pending_hs = None
-                        if step_is_subset_comm:
-                            _full_len = p_slice.stop - p_slice.start
-                            hs_p = torch.empty(B, _full_len, inner_dim,
-                                               device=device, dtype=hs_dtype)
-                            _idx = patch_edit_idx[my_patch]
-                            if _idx.numel() > 0:
-                                hs_p[:, _idx, :] = hs_recv
-                        else:
-                            hs_p = hs_recv
-
-                    if cold_skip_enabled and edit_mask_global is not None:
-                        edit_idx_in_patch = patch_edit_idx[my_patch]
-                        async_step_id = step_i - warmup_steps
-                        is_refresh_step = force_refresh or (async_step_id % cold_interval == 0)
-                    else:
-                        edit_idx_in_patch = None
-                        is_refresh_step = True
-
-                    cache.set_kv_refresh_step(is_refresh_step)
-                    hs_p, _ehs_unused = run_local_blocks_cold_skip(
-                        transformer, layer_start, layer_end,
-                        hs_p, ehs, mask, temb, rope,
-                        cache=cache, patch_idx=my_patch,
-                        patch_slice=p_slice,
-                        edit_idx_in_patch=edit_idx_in_patch,
-                        is_refresh_step=is_refresh_step,
-                    )
-
-                    if not is_last:
-                        if step_is_subset_comm:
-                            _idx = patch_edit_idx[my_patch]
-                            if _idx.numel() > 0:
-                                send_buf = hs_p[:, _idx, :].contiguous()
-                            else:
-                                send_buf = hs_p[:, :1, :].contiguous()
-                        else:
-                            send_buf = hs_p.contiguous()
-                        send_keepalive.append(send_buf)
-                        pending_sends.append(dist.isend(send_buf, dst=rank + 1))
-                    else:
-                        out = last_rank_project(transformer, hs_p, temb)
-                        send_buf = out.contiguous()
-                        send_keepalive.append(send_buf)
-                        pending_sends.append(dist.isend(send_buf, dst=0))
-
-            for req in pending_sends:
+            for req, _buf in pending_sends:
                 req.wait()
-            if pending_hs is not None:
-                pending_hs.wait()
-                pending_hs = None
-
-            if is_first and world_size > 1:
-                for p_idx in range(num_patches):
-                    dist.recv(np_bufs[p_idx], src=world_size - 1)
-
             set_patched_mode(transformer, False, None)
-
             cache.commit_pending()
-
-            if is_first:
-                noise_pred = torch.zeros(B, lat.shape[1], proj_out_channels,
-                                         device=device, dtype=hs_dtype)
-                for p_slice, np_p in zip(patches, np_bufs):
-                    noise_pred[:, p_slice, :] = np_p
-                return noise_pred
-            return None
+            return torch.cat(predictions, dim=1) if is_last else None
 
         torch.set_grad_enabled(False)
         edit_mask_global = None
         patch_edit_idx_cache: tuple[list, list] | None = None
         _patch_edit_cache_key = None
-        _recv_bufs_cache: dict = {}
-        _np_bufs_cache: dict = {}
+        recv_storage = None
         cold_skip_enabled = (args.detect_method == "velocity_cos"
                             and int(args.asympipe_cold_interval) > 0)
         cold_interval = int(args.asympipe_cold_interval) if cold_skip_enabled else 0
@@ -1888,6 +1736,7 @@ def main():
 
         for step_i in range(n_steps):
             t = timesteps[step_i]
+            neg_noise_pred = None
 
             txt_seq_lens = txt_seq_lens_fixed
 
@@ -1908,8 +1757,6 @@ def main():
                                                   num_patches)
                 patch_edit_idx_cache = None
                 _patch_edit_cache_key = None
-                _recv_bufs_cache.clear()
-                _np_bufs_cache.clear()
                 row_reorder_active = False
                 if is_first:
                     pass
@@ -1922,8 +1769,7 @@ def main():
                     neg_txt_seq_lens = neg_txt_seq_lens_fixed
                     neg_noise_pred = one_sync_forward(latents, neg_embeds, neg_embeds_mask,
                                                        neg_txt_seq_lens, t, txt_seq_len_neg, cache=neg_cache)
-                    if is_first:
-                        noise_pred = combine_cfg(noise_pred, neg_noise_pred, args.cfg)
+                noise_pred = finish_prediction(noise_pred, neg_noise_pred)
 
                 if is_first:
                     if (args.detect_method == "velocity_cos"
@@ -2020,8 +1866,7 @@ def main():
                         neg_txt_seq_lens, t, txt_seq_len_neg, patch_slices,
                         cache=neg_cache, step_i=step_i,
                     )
-                    if is_first:
-                        noise_pred = combine_cfg(noise_pred, neg_noise_pred, args.cfg)
+                noise_pred = finish_prediction(noise_pred, neg_noise_pred)
                 if is_first:
                     latents = pipe.scheduler.step(noise_pred, t, latents, return_dict=False)[0].to(dtype)
                 dist.broadcast(latents, src=0)

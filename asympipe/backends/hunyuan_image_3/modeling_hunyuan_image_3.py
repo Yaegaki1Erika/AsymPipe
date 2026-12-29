@@ -1169,10 +1169,27 @@ class HunyuanMoE(nn.Module):
         if self._moe_impl == "flashinfer":
             assert flashinfer is not None, "When using fused_moe, flashinfer must be installed."
 
+    def _dispatch_experts(self, tokens, topk_idx):
+        """Group routes once, then restore the original token and top-k order."""
+        expert_ids, slots = topk_idx.reshape(-1).sort(stable=True)
+        boundaries = torch.arange(1, self.num_experts, device=slots.device)
+        ends = torch.searchsorted(expert_ids, boundaries)
+        grouped = tokens.index_select(0, slots // self.moe_topk)
+        outputs = torch.empty_like(grouped)
+
+        # Transfer all split points together. Boolean indexing in the expert
+        # loop would synchronize the device separately for every selection.
+        start = 0
+        for expert, end in zip(self.experts, [*ends.tolist(), slots.numel()]):
+            if end > start or torch.is_grad_enabled():
+                result = expert(grouped[start:end])
+                outputs.index_copy_(0, slots[start:end], result.to(outputs.dtype))
+            start = end
+        return outputs
+
     def forward(self, hidden_states):
         torch.cuda.set_device(hidden_states.device.index)
         bsz, seq_len, hidden_size = hidden_states.shape
-        input_hidden_states = hidden_states
 
         if self.config.use_mixed_mlp_moe:
             hidden_states_mlp = self.shared_mlp(hidden_states)
@@ -1206,18 +1223,7 @@ class HunyuanMoE(nn.Module):
                 # Cast back to the input dtype
                 topk_weights = topk_weights.to(hidden_states.dtype)
 
-                # Flatten for easier indexing
-                flat_topk_idx = topk_idx.view(-1)
-                hidden_states_flat = input_hidden_states.view(-1, hidden_size)    # (bsz * seq_len, hidden_size)
-                hidden_states_repeated = hidden_states_flat.repeat_interleave(self.moe_topk, dim=0)  # (bsz * seq_len * k, hidden_size)
-
-                # Forward through experts
-                expert_outputs = torch.zeros_like(hidden_states_repeated, dtype=hidden_states_repeated.dtype, device=hidden_states_repeated.device)
-                for i in range(self.num_experts):
-                    expert_mask = (flat_topk_idx == i)
-                    selected_inputs = hidden_states_repeated[expert_mask]
-                    expert_output = self.experts[i](selected_inputs)    # compatible with zero tensor
-                    expert_outputs[expert_mask] = expert_output
+                expert_outputs = self._dispatch_experts(reshaped_input, topk_idx)
 
                 # Weighted sum of expert outputs
                 combined_output = (expert_outputs.view(

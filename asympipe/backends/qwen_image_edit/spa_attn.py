@@ -100,6 +100,14 @@ def _kv_slice_for(name: str, k_bhsd: torch.Tensor, v_bhsd: torch.Tensor,
     raise KeyError(name)
 
 
+def _attention_layout(x: torch.Tensor) -> torch.Tensor:
+    # CUDA attention supports sequence-major views with a contiguous head
+    # dimension. Copying each source here would duplicate the entire KV.
+    if x.is_cuda and x.stride(-1) == 1:
+        return x
+    return x.contiguous()
+
+
 def _need_recompute(entry: dict, step_idx: int, interval: int) -> bool:
     if entry["data"] is None:
         return True
@@ -125,7 +133,7 @@ def spa_attention(
     cfg = ctx.cfg
     assert cfg is not None and cfg.enabled, "spa_attention called without enabled cfg"
 
-    q_bhsd = q.transpose(1, 2).contiguous()
+    q_bhsd = _attention_layout(q.transpose(1, 2))
     k_bhsd = k.transpose(1, 2)
     v_bhsd = v.transpose(1, 2)
     B, H, Nq, D = q_bhsd.shape
@@ -177,8 +185,8 @@ def spa_attention(
             if name in static_expired or entry["data"] is None:
                 k_b, v_b = _kv_slice_for(name, k_bhsd, v_bhsd,
                                          txt_seq, gen_seq, cond_seq)
-                k_b = k_b.contiguous()
-                v_b = v_b.contiguous()
+                k_b = _attention_layout(k_b)
+                v_b = _attention_layout(v_b)
                 o_b, lse_b = _attn_with_lse(q_bhsd, k_b, v_b, scale)
                 entry["data"] = (o_b.detach().to(store_dtype),
                                  lse_b.detach().to(torch.float32))
@@ -221,13 +229,14 @@ def spa_attention(
         if _need_recompute(entry, step_idx, interval):
             k_b, v_b = _kv_slice_for(name, k_bhsd, v_bhsd,
                                      txt_seq, gen_seq, cond_seq)
-            k_b = k_b.contiguous()
-            v_b = v_b.contiguous()
+            k_b = _attention_layout(k_b)
+            v_b = _attention_layout(v_b)
             o_b, lse_b = _attn_with_lse(q_bhsd, k_b, v_b, scale)
-            entry["data"] = (o_b.detach().to(store_dtype),
-                             lse_b.detach().to(torch.float32))
+            o_use = o_b.detach().to(store_dtype)
+            lse_use = lse_b.detach().to(torch.float32)
+            # A source refreshed every step has no future cache hits.
+            entry["data"] = (o_use, lse_use) if interval > 1 else None
             entry["last_step"] = step_idx
-            o_use, lse_use = entry["data"]
             dbg_compute.append(name)
         else:
             o_use, lse_use = entry["data"]

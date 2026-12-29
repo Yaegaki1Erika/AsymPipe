@@ -255,12 +255,10 @@ def forward_local_layers_asympipe(
     elif freeze_kv_on_edit:
         pkv_for_edit = FrozenKVCacheView(
             frozen_kv_k, frozen_kv_v, backing_cache=past_key_values)
+    # Subsequent layers consume the same compact row order directly.
+    hs_subset = hidden_states if hidden_states_is_compute_subset else hidden_states[:, ci, :]
     for idx in range(layer_start, layer_end):
         layer = model.model.layers[idx]
-        if hidden_states_is_compute_subset and idx == layer_start:
-            hs_subset = hidden_states
-        else:
-            hs_subset = hidden_states[:, ci, :]
         out = layer(
             hs_subset,
             attention_mask=am_compute,
@@ -273,8 +271,8 @@ def forward_local_layers_asympipe(
             first_step=False,
         )
         cached = layer_output_cache[idx][patch_idx]
-        cached[:, ci, :] = out[0]
+        hs_subset = out[0]
+        cached[:, ci, :] = hs_subset
         hidden_states = cached
-        layer_output_cache[idx][patch_idx] = hidden_states.data
 
     return hidden_states

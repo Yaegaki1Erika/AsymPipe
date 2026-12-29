@@ -234,17 +234,21 @@ def build_row_reorder(edit_mask_2d: torch.Tensor, num_patches: int,
     sorted_rows = row_edit_ratio.argsort()
     patch_rows: List[List[int]] = [[] for _ in range(num_patches)]
     capacities = list(forced_patch_heights)
+    # Keep device-specific tie ordering, but avoid a device sync per candidate.
+    ratios = row_edit_ratio.tolist()
+    loads = [0.0] * num_patches
 
     for row_idx in reversed(sorted_rows.tolist()):
         best_p, best_cap, best_load = -1, -1, float("inf")
         for p in range(num_patches):
             if capacities[p] > 0:
-                load = sum(row_edit_ratio[r].item() for r in patch_rows[p])
+                load = loads[p]
                 if (capacities[p] > best_cap
                         or (capacities[p] == best_cap and load < best_load)):
                     best_p, best_cap, best_load = p, capacities[p], load
         patch_rows[best_p].append(row_idx)
         capacities[best_p] -= 1
+        loads[best_p] += ratios[row_idx]
 
     for p in range(num_patches):
         patch_rows[p].sort()
@@ -253,11 +257,12 @@ def build_row_reorder(edit_mask_2d: torch.Tensor, num_patches: int,
     for p in range(num_patches):
         reorg_list.extend(patch_rows[p])
     reorg_row_order = torch.tensor(reorg_list, dtype=torch.long, device=device)
-    restore_row_order = torch.zeros(H, dtype=torch.long, device=device)
-    for new_pos, orig_row in enumerate(reorg_list):
-        restore_row_order[orig_row] = new_pos
-    return reorg_row_order, restore_row_order, patch_rows
+    return reorg_row_order, reorg_row_order.argsort(), patch_rows
 
+
+def expand_row_order(rows: torch.Tensor, width: int) -> torch.Tensor:
+    """Expand a permutation of rows into a permutation of contiguous groups."""
+    return (rows[:, None] * width + torch.arange(width, device=rows.device)).flatten()
 
 
 def input_layers_forward(model, images, timesteps, image_mask, cond_vae_images,
@@ -606,19 +611,14 @@ def run_one(args):
             model.num_special_tokens or 1,
             gen_token_h, gen_token_w,
             int(guidance_scale * 1000),
-            gen_token_h * gen_token_w,
         ], device=device, dtype=torch.long)
     else:
-        shape_info = torch.zeros(8, dtype=torch.long, device=device)
+        shape_info = torch.zeros(7, dtype=torch.long, device=device)
     dist.broadcast(shape_info, src=0)
 
-    latent_h_all = shape_info[0].item()
-    latent_w_all = shape_info[1].item()
-    n_special = shape_info[3].item()
-    token_h_all = shape_info[4].item()
-    token_w_all = shape_info[5].item()
-    guidance_scale = shape_info[6].item() / 1000.0
-    n_image_tokens = shape_info[7].item()
+    (latent_h_all, latent_w_all, latent_channels, n_special,
+     token_h_all, token_w_all, guidance_milli) = shape_info.tolist()
+    guidance_scale = guidance_milli / 1000.0
     model.num_special_tokens = n_special
     hidden_dim = model.config.hidden_size
     patch_size = model.config.patch_size
@@ -660,7 +660,7 @@ def run_one(args):
     tokens_per_patch = ph_data[num_patches:2*num_patches].tolist()
 
     if is_last and not is_first:
-        latent_recv = torch.zeros(1, shape_info[2].item(), latent_h_all, latent_w_all,
+        latent_recv = torch.zeros(1, latent_channels, latent_h_all, latent_w_all,
                                    dtype=torch.bfloat16, device=device)
 
     if is_first:
@@ -720,7 +720,7 @@ def run_one(args):
             _tmp_input_ids, model.generation_config, _tmp_mk)
         warmup_attn_mask = _tmp_mk['attention_mask']
 
-        _tmp_latent = torch.zeros(1, shape_info[2].item(), latent_h_all, latent_w_all,
+        _tmp_latent = torch.zeros(1, latent_channels, latent_h_all, latent_w_all,
                                    dtype=torch.bfloat16, device=device)
         _tmp_lmi = torch.cat([_tmp_latent, _tmp_latent], dim=0)
         _tmp_mk2 = {}
@@ -820,7 +820,6 @@ def run_one(args):
             pass
 
     partition_active = False
-    latent_reorg_row_order_t = None
     latent_restore_row_order = None
     reorg_token_order_t = None
     restore_row_order = None
@@ -828,8 +827,6 @@ def run_one(args):
     reorder_sin_patches = None
     reorder_patch_pos_ids = None
     reorder_patch_am = None
-    restore_token_order = None
-    _asympipe_skip_ready = False
     patch_edit_local: List[torch.Tensor] = []
     patch_nonedit_local: List[torch.Tensor] = []
     patch_idx_all: List[torch.Tensor] = []
@@ -854,14 +851,17 @@ def run_one(args):
         _off += tpp
 
     def _maybe_broadcast_and_build_two_zone(current_step: int):
-        nonlocal _asympipe_skip_ready, asympipe_ready_step, partition_active
-        nonlocal latent_reorg_row_order_t, latent_restore_row_order
-        nonlocal reorg_token_order_t, restore_token_order, restore_row_order
+        nonlocal asympipe_ready_step, partition_active
+        nonlocal latent_restore_row_order, reorg_token_order_t, restore_row_order
         nonlocal reorder_cos_patches, reorder_sin_patches
         nonlocal reorder_patch_pos_ids, reorder_patch_am
         nonlocal patch_edit_local, patch_nonedit_local
         nonlocal patch_idx_all, patch_idx_edit, pre_edit
         nonlocal recv_patch_edit_buffers, layer_output_cache
+
+        # All ranks know the one step at which VRA can produce a mask.
+        if current_step != args.detect_step_b:
+            return False
 
         if is_first:
             det_flag = torch.tensor([1 if vra.done else 0], device=device, dtype=torch.long)
@@ -869,7 +869,7 @@ def run_one(args):
             det_flag = torch.zeros(1, device=device, dtype=torch.long)
         dist.broadcast(det_flag, src=0)
 
-        if det_flag.item() != 1 or _asympipe_skip_ready:
+        if det_flag.item() != 1:
             return False
 
         edit_mask_for_broadcast = None
@@ -951,37 +951,14 @@ def run_one(args):
             reorg_row_order, restore_row_order, _ = build_row_reorder(
                 edit_mask_2d, num_patches, orig_token_heights)
 
-            latent_reorg_row_order = []
-            for tr in reorg_row_order.tolist():
-                for dp in range(patch_size):
-                    latent_reorg_row_order.append(tr * patch_size + dp)
-            latent_reorg_row_order_t = torch.tensor(
-                latent_reorg_row_order, dtype=torch.long, device=device)
-            latent_restore_row_order = torch.zeros_like(latent_reorg_row_order_t)
-            for new_pos, orig_row in enumerate(latent_reorg_row_order):
-                latent_restore_row_order[orig_row] = new_pos
-
-            row_assignments: List[List[int]] = [[] for _ in range(num_patches)]
-            offset = 0
-            for p in range(num_patches):
-                ph_tok = orig_token_heights[p]
-                row_assignments[p] = reorg_row_order[offset:offset + ph_tok].tolist()
-                offset += ph_tok
-
-            patch_token_indices: List[List[int]] = []
-            for p in range(num_patches):
-                idx = []
-                for r in row_assignments[p]:
-                    idx.extend(range(r * token_w_all, (r + 1) * token_w_all))
-                patch_token_indices.append(idx)
+            latent_restore_row_order = expand_row_order(restore_row_order, patch_size)
+            reorg_token_order_t = expand_row_order(reorg_row_order, token_w_all)
 
             reorder_cos_patches = []
             reorder_sin_patches = []
             reorder_patch_pos_ids = []
             reorder_patch_am = []
-            for pidx in range(num_patches):
-                idx = patch_token_indices[pidx]
-                idx_t = (n_special + torch.tensor(idx, dtype=torch.long, device=device))
+            for idx_t in (reorg_token_order_t + n_special).split(tokens_per_patch):
                 reorder_patch_pos_ids.append(torch.cat([
                     nf_pos_ids[:, :n_special],
                     nf_pos_ids.index_select(1, idx_t)
@@ -1002,24 +979,8 @@ def run_one(args):
                 else:
                     reorder_patch_am.append(None)
 
-            reorg_token_order = []
-            for p in range(num_patches):
-                reorg_token_order.extend(patch_token_indices[p])
-            reorg_token_order_t = torch.tensor(
-                reorg_token_order, dtype=torch.long, device=device)
-            restore_token_order = torch.zeros(n_image_tokens, dtype=torch.long, device=device)
-            for new_pos, orig_idx in enumerate(reorg_token_order):
-                restore_token_order[orig_idx] = new_pos
-
             reordered_edit_mask = edit_mask_flat[reorg_token_order_t.cpu()]
             partition_active = True
-            if is_first:
-                edits_per_patch = []
-                off = 0
-                for p in range(num_patches):
-                    tpp = tokens_per_patch[p]
-                    edits_per_patch.append(int(reordered_edit_mask[off:off + tpp].sum().item()))
-                    off += tpp
         else:
             reordered_edit_mask = edit_mask_flat
             partition_active = False
@@ -1074,7 +1035,6 @@ def run_one(args):
                 for idx in patch_idx_edit
             ]
 
-        _asympipe_skip_ready = True
         asympipe_ready_step = int(current_step)
         return True
 
