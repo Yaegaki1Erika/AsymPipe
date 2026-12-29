@@ -408,6 +408,7 @@ class HunyuanMask(unittest.TestCase):
         self.ctx = hs._SPAContext()
         self.ctx.attn = NS()
         self.ctx.cfg = hs.SPAConfig(
+            cond_edit_interval=5,
             cond_nonedit_interval=5,
             gen_nonedit_interval=1,
             min_q_tokens=1,
@@ -446,7 +447,7 @@ class HunyuanMask(unittest.TestCase):
         self.ctx.cache.query_splits[0] = (torch.tensor([1, 3]), torch.tensor([0, 2, 4]))
         self.check_mask(self.mask)
         self.assertEqual(self.ctx.cache.calls, 1)
-        self.assertIn(("three", 0, 2), self.ctx.attn._spa_cache)
+        self.assertIn(("three", 0, 2, 1), self.ctx.attn._spa_cache)
         self.ctx.cache.set_step(9, "cache")
         self.check_mask(self.mask)
         self.assertEqual(self.ctx.cache.static_hits, 1)

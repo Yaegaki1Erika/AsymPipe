@@ -41,7 +41,8 @@ def parse_args():
     p.add_argument("--diff-infer-steps", type=int, default=50)
     p.add_argument("--image-size", type=str, default="1024x1024")
     p.add_argument("--save", type=str, default="./outputs/asympipe.png")
-    p.add_argument("--moe-impl", type=str, default="eager")
+    p.add_argument("--moe-impl", choices=("eager", "triton", "flashinfer"), default="triton",
+                   help="Use grouped BF16 experts by default, or select eager or flashinfer.")
     p.add_argument("--attn-impl", type=str, default="sdpa")
     p.add_argument("--use-system-prompt", type=str, default="en_unified")
     p.add_argument("--bot-task", type=str, default="image")
@@ -64,6 +65,8 @@ def parse_args():
     spa = p.add_mutually_exclusive_group()
     spa.add_argument("--use-spa", dest="use_spa", action="store_true", default=True)
     spa.add_argument("--no-spa", dest="use_spa", action="store_false")
+    p.add_argument("--spa-compact-kv", action=argparse.BooleanOptionalAction, default=True,
+                   help="Share KV across grouped query heads on edit-only SPA steps.")
     p.add_argument("--spa-kernel", choices=("auto", "native", "triton", "merge"),
                    default="auto", help="Select the SPA inference kernel.")
     p.add_argument("--spa-text-interval", type=int, default=50)
@@ -472,6 +475,15 @@ def run_one(args):
         gc.collect()
         torch.cuda.empty_cache()
 
+        if args.moe_impl == "triton":
+            from hunyuan_image_3.modeling_hunyuan_image_3 import HunyuanMoE
+            experts = [layer.mlp for layer in model.model.layers[layer_start:layer_end]
+                       if isinstance(layer.mlp, HunyuanMoE)]
+            packed = sum(layer.prepare_triton_experts() for layer in experts)
+            print(f"[rank {rank}] Triton MoE prepared on {packed}/{len(experts)} layers, "
+                  "remaining layers use eager", flush=True)
+            torch.cuda.empty_cache()
+
         dist.barrier()
 
         _MODEL_CACHE = dict(
@@ -780,7 +792,8 @@ def run_one(args):
     if is_first:
         print(f"[AsymPipe] warmup={warmup_steps} detect={args.detect_step_b} "
               f"tau={args.cos_thresh} interval={args.nonedit_interval} "
-              f"spa={args.use_spa} spa_kernel={args.spa_kernel} reorder={args.row_reorder}")
+              f"spa={args.use_spa} spa_kernel={args.spa_kernel} "
+              f"compact_kv={args.use_spa and args.spa_compact_kv} reorder={args.row_reorder}")
 
     from hunyuan_image_3.modeling_hunyuan_image_3 import HunyuanStaticCache
     local_kv_cache = HunyuanStaticCache(
@@ -798,6 +811,7 @@ def run_one(args):
         spa_cfg = SPAConfig(
             enabled=True,
             kernel=args.spa_kernel,
+            compact_kv=args.spa_compact_kv,
             text_interval=args.spa_text_interval,
             cond_edit_interval=args.spa_cond_edit_interval,
             cond_nonedit_interval=args.spa_cond_nonedit_interval,

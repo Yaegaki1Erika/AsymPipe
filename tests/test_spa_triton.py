@@ -177,6 +177,7 @@ class FusedSPATest(unittest.TestCase):
         def ctx(mode):
             c = hs._SPAContext()
             c.cfg = hs.SPAConfig(
+                cond_edit_interval=5,
                 cond_nonedit_interval=5,
                 gen_nonedit_interval=1,
                 min_q_tokens=1,

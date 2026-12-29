@@ -82,6 +82,23 @@ The Hunyuan launcher accepts the following combinations of RDR and SPA flags. Se
 
 Hunyuan requires at least two ranks. It partitions every layer exactly once even when the rank count does not divide 32. Qwen permits uneven patch heights. Its KV, block output and SPA caches are scoped to one sample and CFG branch. Budget memory for both branches when using true CFG.
 
+### Hunyuan acceleration defaults
+
+Hunyuan enables Triton MoE and compact KV by default. The standard launcher needs no extra flags. Use `--moe-impl eager` or `--no-spa-compact-kv` independently to disable either optimization. To disable both for a baseline run, use the following command.
+
+```bash
+NUM_GPUS=8 bash examples/hy3_asympipe.sh --moe-impl eager --no-spa-compact-kv
+```
+
+- `--moe-impl triton` groups expert routes on the GPU, gathers input rows in the first projection and restores top-k order in the down projection. It supports frozen BF16 SwiGLU experts without biases on SM80 or newer. The hidden and intermediate dimensions must be multiples of 128, with top-k in 1, 2, 4 or 8. The runner packs each local layer after loading its weights and reports the number enabled on each rank. Packing needs temporary space for one projection stack (3 GiB for 64 experts with widths 4096 and 3072). The original parameters share that storage afterward. Unsupported layers, deterministic execution and unavailable Triton kernels fall back to eager execution.
+- `--spa-compact-kv` lets groups of query heads read the original KV heads directly on eligible three-source edit steps. This requires one special token and an unrestricted image region. Other cases keep the existing dispatch and mask handling.
+
+These optimizations can change BF16 rounding. Compare the defaults and the baseline with the same inputs and seeds when measuring quality. Warm up each representative shape before recording latency. The following single-GPU benchmark uses a randomly initialized Hunyuan decoder layer with 4096 generated and 4096 conditioning tokens. It reports warmed static-cache hits. Use `--part moe` or `--part attention` to isolate either component.
+
+```bash
+python -B tests/benchmark_hunyuan.py --part layer
+```
+
 ### SPA kernels
 
 Both launchers accept `--spa-kernel`. This flag applies when SPA is active.

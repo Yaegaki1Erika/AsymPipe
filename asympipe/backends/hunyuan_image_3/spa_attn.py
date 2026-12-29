@@ -56,16 +56,17 @@ DYNAMIC_SOURCES = ('gen_edit', 'gen_nonedit')
 class SPAConfig:
     enabled: bool = True
     text_interval: int = 50
-    cond_edit_interval: int = 5
-    cond_nonedit_interval: int = 25
+    cond_edit_interval: int = 20
+    cond_nonedit_interval: int = 20
     special_interval: int = 50
     gen_edit_interval: int = 1
-    gen_nonedit_interval: int = 5
+    gen_nonedit_interval: int = 1
     q_chunk: int = 1024
     min_q_tokens: int = 128
     min_saved_kv_tokens: int = 512
     store_dtype: Optional[torch.dtype] = None
     kernel: str = "auto"
+    compact_kv: bool = True
 
     def interval_of(self, name: str) -> int:
         """Effective interval for a logical SPA source."""
@@ -308,7 +309,27 @@ class _SPAContext:
 _SPA_CTX = _SPAContext()
 
 
-def _spa_queries(q, k, v, mask, scale, ctx):
+def try_compact_kv(attn, q, k, v, mask):
+    """Use the original grouped KV heads on eligible edit-only steps."""
+    ctx = _SPA_CTX
+    if (ctx.attn is not attn or ctx.cfg is None or not ctx.cfg.compact_kv
+            or not ctx.is_gen_non_first or _ORIG_SDPA is None
+            or not ctx.cfg.can_use_three_source()
+            or ctx.cache._detect_lat_hw is None
+            or ctx.cache.get_step_type(ctx.cache.current_step) == "full"
+            or ctx.patch_key in ctx.cache.query_splits
+            or ctx.cache._n_special_tokens != 1
+            or k.shape != v.shape or not k.shape[1] or q.shape[1] % k.shape[1]
+            or (mask is not None and (mask.ndim != 4 or mask.shape[1] != 1))):
+        return None
+    try:
+        return _spa_queries(q, k, v, mask, None, ctx, compact_kv=True)
+    except _SPARecoverable:
+        # The ordinary dispatcher handles restricted masks and counts fallbacks.
+        return None
+
+
+def _spa_queries(q, k, v, mask, scale, ctx, compact_kv=False):
     """Restrict unmasked source caching to eligible generated-image queries."""
     cache = ctx.cache
     n_special = cache._n_special_tokens
@@ -351,11 +372,21 @@ def _spa_queries(q, k, v, mask, scale, ctx):
         edit_q, dense_q = q[..., n_special:, :], q[..., :n_special, :]
     else:
         edit_q, dense_q = q.index_select(-2, edit), q.index_select(-2, dense)
+    if compact_kv:
+        # Queries in one group share the same KV. Each row has an independent
+        # softmax. The single special row's mask broadcasts across its group.
+        b, heads, _, d = q.shape
+        kv_heads = k.shape[1]
+        edit_q = edit_q.reshape(b, kv_heads, -1, d)
+        dense_q = dense_q.reshape(b, kv_heads, -1, d)
     edit_out = _spa_compute(edit_q, k, v, None, scale, ctx)
     cache.calls += 1
     if not dense_q.shape[-2]:
         return edit_out
     dense_out = _ORIG_SDPA(dense_q, k, v, attn_mask=dense_mask, scale=scale)
+    if compact_kv:
+        dense_out = dense_out.reshape(b, heads, 1, d)
+        edit_out = edit_out.reshape(b, heads, n_edit, d)
     if split is None:
         return torch.cat([dense_out, edit_out], dim=-2)
     out = torch.empty_like(q)
@@ -405,7 +436,8 @@ def _spa_compute_three(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     if streams is None:
         streams = {}
         attn._spa_cache = streams
-    pkey = ('three', ctx.patch_key, int(Nq))
+    # A folded query and a regular query can have the same row count.
+    pkey = ('three', ctx.patch_key, int(Nq), q.shape[1])
     stream = streams.get(pkey)
     if stream is None:
         stream = {

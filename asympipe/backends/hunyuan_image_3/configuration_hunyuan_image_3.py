@@ -177,7 +177,7 @@ class HunyuanImage3Config(PretrainedConfig):
             pool_type="last",
             pad_id=-1,
             # Added
-            moe_impl="eager",
+            moe_impl="triton",
             vae_downsample_factor=(16, 16),     # (h, w)
             img_proj_type="unet",
             patch_size=1,

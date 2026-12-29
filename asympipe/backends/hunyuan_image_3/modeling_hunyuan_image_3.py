@@ -1153,6 +1153,8 @@ class HunyuanMoE(nn.Module):
             [HunyuanMLP(config, layer_idx=layer_idx, is_shared_mlp=False, is_moe=True) for _ in range(self.num_experts)]
         )
 
+        self._packed_experts = None
+        self._triton_unavailable = False
         self._moe_impl = config.moe_impl
         # For FlashInfer
         self.moe_weight = None
@@ -1168,6 +1170,38 @@ class HunyuanMoE(nn.Module):
         self._moe_impl = value
         if self._moe_impl == "flashinfer":
             assert flashinfer is not None, "When using fused_moe, flashinfer must be installed."
+
+    def prepare_triton_experts(self):
+        """Prepare the optional inference path after the final device placement."""
+        if self.training or torch.are_deterministic_algorithms_enabled() or self._triton_unavailable:
+            return False
+        if self._packed_experts is None:
+            try:
+                from . import _moe_triton
+                self._packed_experts = _moe_triton.prepare(self)
+            except (ImportError, OSError, torch.cuda.OutOfMemoryError) as exc:
+                warnings.warn(f"Using eager MoE because Triton setup failed: {exc}", RuntimeWarning)
+            self._triton_unavailable = self._packed_experts is None
+        return self._packed_experts is not None
+
+    def _triton_forward(self, tokens, indices, gates):
+        # Direct model users can initialize lazily after device placement.
+        if self._packed_experts is None and not self.prepare_triton_experts():
+            return None
+        from . import _moe_triton
+        try:
+            return _moe_triton.run(self._packed_experts, tokens, indices, gates)
+        except _moe_triton.COMPILE_ERRORS as exc:
+            self._triton_unavailable = True
+            self._packed_experts = None
+            warnings.warn(f"Using eager MoE because Triton compilation failed: {exc}", RuntimeWarning)
+            return None
+
+    def _apply(self, fn, recurse=True):
+        # Parameter storage may change during a device or dtype conversion.
+        self._packed_experts = None
+        self._triton_unavailable = False
+        return super()._apply(fn, recurse=recurse)
 
     def _dispatch_experts(self, tokens, topk_idx):
         """Group routes once, then restore the original token and top-k order."""
@@ -1223,11 +1257,16 @@ class HunyuanMoE(nn.Module):
                 # Cast back to the input dtype
                 topk_weights = topk_weights.to(hidden_states.dtype)
 
-                expert_outputs = self._dispatch_experts(reshaped_input, topk_idx)
-
-                # Weighted sum of expert outputs
-                combined_output = (expert_outputs.view(
-                    bsz * seq_len, self.moe_topk, hidden_size) * topk_weights.unsqueeze(-1)).sum(dim=1)  # (bsz * seq_len, hidden_size)
+                combined_output = None
+                if (self._moe_impl == "triton" and not self._triton_unavailable
+                        and not self.training and not torch.is_grad_enabled()
+                        and not torch.are_deterministic_algorithms_enabled()):
+                    combined_output = self._triton_forward(reshaped_input, topk_idx, topk_weights)
+                if combined_output is None:
+                    expert_outputs = self._dispatch_experts(reshaped_input, topk_idx)
+                    combined_output = (expert_outputs.view(
+                        bsz * seq_len, self.moe_topk, hidden_size)
+                        * topk_weights.unsqueeze(-1)).sum(dim=1)
                 combined_output = combined_output.to(hidden_states.dtype).view(bsz, seq_len, hidden_size)
 
         if self.config.use_mixed_mlp_moe:
@@ -1456,6 +1495,16 @@ class HunyuanImage3SDPAAttention(nn.Module):
             cache_kwargs = {"cache_position": position_ids}
             key_states, value_states = past_key_value.update(key_states, value_states, self.layer_idx, cache_kwargs)
             query_states = query_states.to(key_states.dtype)
+
+        if (self.num_key_value_groups > 1 and not _pf_patched
+                and _pf_external_kv is None and _pf_reorder is None
+                and getattr(self, '_asympipe_cache', None) is None
+                and getattr(getattr(self, '_spa_cfg', None), 'compact_kv', False)):
+            from .spa_attn import try_compact_kv
+            grouped = try_compact_kv(self, query_states, key_states, value_states, attention_mask)
+            if grouped is not None:
+                out = grouped.transpose(1, 2).reshape(bsz, q_len, self.hidden_size_q)
+                return self.o_proj(out), None, past_key_value
 
         key_states = repeat_kv(key_states, self.num_key_value_groups)
         value_states = repeat_kv(value_states, self.num_key_value_groups)
