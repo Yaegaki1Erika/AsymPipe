@@ -15,18 +15,17 @@ from __future__ import annotations
 import math
 import torch
 from dataclasses import dataclass
-from typing import Optional, Tuple, List
+from typing import Optional, Tuple
 
+from asympipe.core.spa_kernels import try_attention, try_merge
 from asympipe.core.spa_attn import (
     _attn_with_lse,
-    _merge_lse,
     _merge_two_partials,
 )
 
 
 SOURCE_NAMES = ("txt", "img_gen", "img_cond")
 STATIC_SOURCES = ("txt", "img_cond")
-DYNAMIC_SOURCES = ("img_gen",)
 
 
 @dataclass
@@ -37,6 +36,7 @@ class QwenSPAConfig:
     gen_interval: int = 1
     store_dtype: Optional[torch.dtype] = None
     verbose: bool = False
+    kernel: str = "auto"
 
     def interval_of(self, name: str) -> int:
         return {
@@ -169,9 +169,6 @@ def spa_attention(
     step_idx = int(ctx.step_idx)
     store_dtype = cfg.store_dtype or v_bhsd.dtype
 
-    dbg_compute: List[str] = []
-    dbg_reuse: List[str] = []
-
     static_expired = [
         n for n in STATIC_SOURCES
         if _need_recompute(entries[n], step_idx, cfg.interval_of(n))
@@ -187,13 +184,16 @@ def spa_attention(
                                          txt_seq, gen_seq, cond_seq)
                 k_b = _attention_layout(k_b)
                 v_b = _attention_layout(v_b)
-                o_b, lse_b = _attn_with_lse(q_bhsd, k_b, v_b, scale)
+                partial = None
+                if name == "img_cond":
+                    partial = try_attention(q_bhsd, k_b, v_b, None, None,
+                                            scale, cfg.kernel)
+                if partial is None:
+                    partial = _attn_with_lse(q_bhsd, k_b, v_b, scale)
+                o_b, lse_b = partial
                 entry["data"] = (o_b.detach().to(store_dtype),
                                  lse_b.detach().to(torch.float32))
                 entry["last_step"] = step_idx
-                dbg_compute.append(name)
-            else:
-                dbg_reuse.append(name)
 
         outs, lses = [], []
         for name in STATIC_SOURCES:
@@ -208,12 +208,13 @@ def spa_attention(
             O_static = outs[0]
             LSE_static = lses[0]
         else:
-            O_static, LSE_static = _merge_two_partials(
-                outs[0], lses[0], outs[1], lses[1])
+            partials = (outs[0], lses[0], outs[1], lses[1])
+            merged = try_merge(*partials, cfg.kernel, write_lse=True)
+            if merged is None:
+                merged = _merge_two_partials(*partials)
+            O_static, LSE_static = merged
         stream["static_merged"] = (O_static.detach().to(store_dtype),
                                    LSE_static.detach().to(torch.float32))
-    else:
-        dbg_reuse.extend(STATIC_SOURCES)
 
     O_static, LSE_static = stream["static_merged"]
     if O_static.device != q_bhsd.device:
@@ -221,42 +222,39 @@ def spa_attention(
         LSE_static = LSE_static.to(q_bhsd.device)
         stream["static_merged"] = (O_static, LSE_static)
 
-    outs_to_merge: List[torch.Tensor] = [O_static]
-    lses_to_merge: List[torch.Tensor] = [LSE_static]
-    for name in DYNAMIC_SOURCES:
-        entry = entries[name]
-        interval = cfg.interval_of(name)
-        if _need_recompute(entry, step_idx, interval):
-            k_b, v_b = _kv_slice_for(name, k_bhsd, v_bhsd,
-                                     txt_seq, gen_seq, cond_seq)
-            k_b = _attention_layout(k_b)
-            v_b = _attention_layout(v_b)
-            o_b, lse_b = _attn_with_lse(q_bhsd, k_b, v_b, scale)
-            o_use = o_b.detach().to(store_dtype)
-            lse_use = lse_b.detach().to(torch.float32)
-            # A source refreshed every step has no future cache hits.
-            entry["data"] = (o_use, lse_use) if interval > 1 else None
-            entry["last_step"] = step_idx
-            dbg_compute.append(name)
-        else:
-            o_use, lse_use = entry["data"]
-            dbg_reuse.append(name)
+    entry = entries["img_gen"]
+    interval = int(cfg.gen_interval)
+    if _need_recompute(entry, step_idx, interval):
+        k_b, v_b = _kv_slice_for("img_gen", k_bhsd, v_bhsd,
+                                 txt_seq, gen_seq, cond_seq)
+        k_b = _attention_layout(k_b)
+        v_b = _attention_layout(v_b)
+        # A fused call produces only the final output. Keep the partial
+        # whenever a future step needs to reuse it independently.
+        if interval <= 1 and store_dtype == v_b.dtype:
+            out = try_attention(q_bhsd, k_b, v_b, O_static, LSE_static,
+                                scale, cfg.kernel, seq_first=True)
+            if out is not None:
+                entry["data"] = None
+                entry["last_step"] = step_idx
+                return out.transpose(1, 2)
+        o_b, lse_b = _attn_with_lse(q_bhsd, k_b, v_b, scale)
+        o_use = o_b.detach().to(store_dtype)
+        lse_use = lse_b.detach().to(torch.float32)
+        entry["data"] = (o_use, lse_use) if interval > 1 else None
+        entry["last_step"] = step_idx
+    else:
+        o_use, lse_use = entry["data"]
         if o_use.device != q_bhsd.device:
             o_use = o_use.to(q_bhsd.device)
             lse_use = lse_use.to(q_bhsd.device)
             entry["data"] = (o_use, lse_use)
-        outs_to_merge.append(o_use)
-        lses_to_merge.append(lse_use)
 
-    if len(outs_to_merge) == 1:
-        out_bhsd = outs_to_merge[0]
-    else:
-        out_bhsd, _ = _merge_lse(outs_to_merge, lses_to_merge)
-
-    if cfg.verbose and ctx.layer_idx == 0 and ctx.patch_key == 0:
-        pass
-
-    return out_bhsd.transpose(1, 2).contiguous().to(q.dtype)
+    partials = (O_static, LSE_static, o_use, lse_use)
+    merged = try_merge(*partials, cfg.kernel, seq_first=True)
+    if merged is None:
+        merged = _merge_two_partials(*partials)
+    return merged[0].transpose(1, 2).contiguous().to(q.dtype)
 
 
 def ensure_module_cache(attn_module) -> dict:

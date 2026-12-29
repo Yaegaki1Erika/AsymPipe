@@ -64,6 +64,8 @@ def parse_args():
     spa = p.add_mutually_exclusive_group()
     spa.add_argument("--use-spa", dest="use_spa", action="store_true", default=True)
     spa.add_argument("--no-spa", dest="use_spa", action="store_false")
+    p.add_argument("--spa-kernel", choices=("auto", "native", "triton", "merge"),
+                   default="auto", help="Select the SPA inference kernel.")
     p.add_argument("--spa-text-interval", type=int, default=50)
     p.add_argument("--spa-cond-edit-interval", type=int, default=20)
     p.add_argument("--spa-cond-nonedit-interval", type=int, default=20)
@@ -778,7 +780,7 @@ def run_one(args):
     if is_first:
         print(f"[AsymPipe] warmup={warmup_steps} detect={args.detect_step_b} "
               f"tau={args.cos_thresh} interval={args.nonedit_interval} "
-              f"spa={args.use_spa} reorder={args.row_reorder}")
+              f"spa={args.use_spa} spa_kernel={args.spa_kernel} reorder={args.row_reorder}")
 
     from hunyuan_image_3.modeling_hunyuan_image_3 import HunyuanStaticCache
     local_kv_cache = HunyuanStaticCache(
@@ -795,6 +797,7 @@ def run_one(args):
         spa_cache._n_special_tokens = int(n_special or 1)
         spa_cfg = SPAConfig(
             enabled=True,
+            kernel=args.spa_kernel,
             text_interval=args.spa_text_interval,
             cond_edit_interval=args.spa_cond_edit_interval,
             cond_nonedit_interval=args.spa_cond_nonedit_interval,

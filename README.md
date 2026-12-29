@@ -82,6 +82,30 @@ The Hunyuan launcher accepts the following combinations of RDR and SPA flags. Se
 
 Hunyuan requires at least two ranks. It partitions every layer exactly once even when the rank count does not divide 32. Qwen permits uneven patch heights. Its KV, block output and SPA caches are scoped to one sample and CFG branch. Budget memory for both branches when using true CFG.
 
+### SPA kernels
+
+Both launchers accept `--spa-kernel`. This flag applies when SPA is active.
+Use `--no-spa` to disable source reuse entirely.
+
+| Value | Behavior |
+| --- | --- |
+| `auto` (default) | Selects a kernel by device and input shape. On Hopper, short query grids with long KV can split KV across thread blocks and reduce the partials in a second launch. |
+| `triton` | Uses a single launch for eligible generation attention and the cached static contribution. This path avoids split-KV scratch memory. |
+| `merge` | Keeps the existing attention backend and uses Triton for the LSE-weighted merge. |
+| `native` | Keeps the original SPA attention and PyTorch merge. Use this for comparisons. |
+
+The fused kernels support unmasked inference with FP16 or BF16, a contiguous head dimension of 64 or 128, and Triton on NVIDIA SM80 or newer. The shape thresholds were tuned on H20. The runners keep the original path for unsupported inputs or missing Triton. Hunyuan uses the optimized three-source path when edit and non-edit intervals match within each source. A generation refresh interval above one keeps the generation partial for later reuse. Masked special tokens continue to use SDPA.
+
+The single-pass kernel initializes the FP32 online softmax state from the cached output and its natural-log partition function. Split-KV attention incorporates this cache once during reduction. Both use FP32 accumulation. Rounding and reduction order can change low bits relative to `native`. Cross-step cache reuse is approximate in all modes. Warm up representative shapes before timing to amortize Triton compilation.
+
+Run the following checks on one GPU with Triton. The benchmark uses synthetic BF16 inputs. It compares warmed SPA calls with fixed static caches by default. The run with `--refresh` includes periodic source refreshes. The CSV reports median microseconds per call, speedup over `native`, peak extra PyTorch allocation in MiB and maximum absolute output difference.
+
+```bash
+python -B tests/test_spa_triton.py -v
+python -B tests/benchmark_spa.py
+python -B tests/benchmark_spa.py --refresh
+```
+
 ## 5. Timing and validation
 
 Hunyuan `latency_s` and Qwen `infer_s` measure the maximum per-rank wall time from input preparation through VAE decoding and postprocessing. The runners synchronize devices at the boundaries. Model loading and output image writing are excluded. Qwen records saving separately in `save_s` for manifest runs. Use a new output directory to keep these timings separate from earlier CSV files.

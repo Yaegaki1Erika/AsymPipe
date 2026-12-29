@@ -12,9 +12,9 @@ previous step, controlled by per-source refresh intervals.  The selected
 partials are merged via the log-sum-exp identity. Reusing a previous step's partial
 output approximates the current attention.
 
-Each fresh recompute is dispatched through the same fused attention kernel
-that ``torch.nn.functional.scaled_dot_product_attention`` uses, with the
-LSE output requested in addition to the standard output.
+The three-source path can fold the cached static partial directly into
+generation attention. Sources with independent refresh schedules retain
+their outputs and LSE statistics for subsequent reuse.
 
 ``apply_spa_attention(model, cache, cfg)`` patches
 ``torch.nn.functional.scaled_dot_product_attention`` at module level; the
@@ -29,6 +29,8 @@ import torch
 import torch.nn.functional as F
 from dataclasses import dataclass
 from typing import Optional, Tuple, Any, List
+
+from asympipe.core.spa_kernels import try_attention, try_merge
 
 
 THREE_SOURCE_NAMES = (
@@ -63,6 +65,7 @@ class SPAConfig:
     min_q_tokens: int = 128
     min_saved_kv_tokens: int = 512
     store_dtype: Optional[torch.dtype] = None
+    kernel: str = "auto"
 
     def interval_of(self, name: str) -> int:
         """Effective interval for a logical SPA source."""
@@ -449,9 +452,16 @@ def _spa_compute_three(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     if static_cached_valid:
         cache.static_hits += 1
     if not static_cached_valid:
-        k_static, v_static = _kv_static_all()
-        O_static, LSE_static = _attn_with_lse(
-            q, k_static, v_static, scale, q_chunk=cfg.q_chunk)
+        # For unmasked queries the static sources occupy one KV prefix.
+        # Read it in place without concatenating text, special and condition KV.
+        partial = None
+        if attn_mask is None and cfg.kernel in ("triton", "auto"):
+            partial = try_attention(q, k[:, :, :gen_start], v[:, :, :gen_start],
+                                    None, None, scale, cfg.kernel)
+        if partial is None:
+            k_static, v_static = _kv_static_all()
+            partial = _attn_with_lse(q, k_static, v_static, scale, q_chunk=cfg.q_chunk)
+        O_static, LSE_static = partial
         stream['static_merged'] = (O_static.detach().to(store_dtype),
                                    LSE_static.detach().to(torch.float32))
         stream['static_step'] = step_idx
@@ -472,6 +482,11 @@ def _spa_compute_three(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     if gen_entry['data'] is None or gen_interval <= 1 \
             or (step_idx - gen_entry['last_step']) >= gen_interval:
         k_gen, v_gen = _kv_gen_all()
+        if gen_interval <= 1 and attn_mask is None and store_dtype == v.dtype:
+            fused = try_attention(q, k_gen, v_gen, O_static, LSE_static,
+                                  scale, cfg.kernel)
+            if fused is not None:
+                return fused
         O_gen, LSE_gen = _attn_with_lse(q, k_gen, v_gen, scale, q_chunk=cfg.q_chunk)
         if gen_interval > 1:
             gen_entry['data'] = (O_gen.detach().to(store_dtype),
@@ -489,7 +504,11 @@ def _spa_compute_three(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
         if gen_interval > 1:
             gen_entry['data'] = (O_gen, LSE_gen)
 
-    out, _ = _merge_two_partials(O_static, LSE_static, O_gen, LSE_gen)
+    partials = (O_static, LSE_static, O_gen, LSE_gen)
+    merged = try_merge(*partials, cfg.kernel)
+    if merged is None:
+        merged = _merge_two_partials(*partials)
+    out, _ = merged
 
     if layer_idx == 0:
         flag_name = f'_spa_step_{step_idx}_logged'

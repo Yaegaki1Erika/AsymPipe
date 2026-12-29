@@ -36,6 +36,9 @@ class Runners(unittest.TestCase):
                 (args.asympipe_warmup, detect, delta, args.cos_thresh), expected
             )
             self.assertTrue(args.use_spa and args.row_reorder)
+            self.assertEqual(args.spa_kernel, "auto")
+            with patch.object(sys, "argv", ["run", *extra, "--spa-kernel", "native"]):
+                self.assertEqual(module.parse_args().spa_kernel, "native")
             with patch.object(
                 sys, "argv", ["run", *extra, "--no-spa", "--no-rdr", "--no-row-reorder"]
             ):

@@ -78,6 +78,8 @@ def parse_args():
     spa = p.add_mutually_exclusive_group()
     spa.add_argument("--use-spa", dest="use_spa", action="store_true", default=True)
     spa.add_argument("--no-spa", dest="use_spa", action="store_false")
+    p.add_argument("--spa-kernel", choices=("auto", "native", "triton", "merge"),
+                   default="auto", help="Select the SPA inference kernel.")
     p.add_argument("--spa-text-interval", type=int, default=5)
     p.add_argument("--spa-cond-interval", type=int, default=2)
     p.add_argument("--spa-gen-interval", type=int, default=1)
@@ -1378,6 +1380,7 @@ def main():
             )
             spa_cfg = QwenSPAConfig(
                 enabled=True,
+                kernel=args.spa_kernel,
                 text_interval=int(args.spa_text_interval),
                 cond_interval=int(args.spa_cond_interval),
                 gen_interval=int(args.spa_gen_interval),
@@ -1416,7 +1419,7 @@ def main():
         if is_first:
             print(f"[AsymPipe] warmup={warmup_steps} detect={args.detect_step} "
                   f"tau={args.cos_thresh} interval={args.asympipe_cold_interval} "
-                  f"spa={args.use_spa} reorder={args.row_reorder} cfg={do_true_cfg}")
+                  f"spa={args.use_spa} spa_kernel={args.spa_kernel} reorder={args.row_reorder} cfg={do_true_cfg}")
         if world_size > 1:
             _warm = torch.zeros(1, device=device, dtype=torch.uint8)
             for _i in range(world_size - 1):
