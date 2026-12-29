@@ -9,8 +9,8 @@ dimension into semantic source segments
 For each source we decide independently whether to recompute the partial
 attention output ``(O_b, LSE_b)`` or to reuse a cached partial from a
 previous step, controlled by per-source refresh intervals.  The selected
-partials are merged via the log-sum-exp identity, yielding a result that is
-numerically equivalent to attention on the full K/V.
+partials are merged via the log-sum-exp identity. Reusing a previous step's partial
+output approximates the current attention.
 
 Each fresh recompute is dispatched through the same fused attention kernel
 that ``torch.nn.functional.scaled_dot_product_attention`` uses, with the
@@ -268,16 +268,13 @@ def _spa_dispatch(query, key, value,
             and ctx.cache._detect_lat_hw is not None
             and is_causal is False
             and dropout_p == 0.0):
-        try:
-            step_type = ctx.cache.get_step_type(int(ctx.cache.current_step))
-        except Exception:
-            step_type = "cache"
-        if step_type != "full":
+        if ctx.cache.get_step_type(int(ctx.cache.current_step)) != "full":
             try:
-                return _spa_compute(query, key, value, attn_mask, scale, ctx)
-            except _SPARecoverable as e:
-                if not getattr(ctx.attn, '_spa_dispatch_warned', False):
-                    ctx.attn._spa_dispatch_warned = True
+                if extra_kwargs:
+                    raise _SPARecoverable("SDPA options require the native implementation")
+                return _spa_queries(query, key, value, attn_mask, scale, ctx)
+            except _SPARecoverable:
+                ctx.cache.fallbacks += 1
 
     return _ORIG_SDPA(query, key, value,
                       attn_mask=attn_mask, dropout_p=dropout_p,
@@ -306,6 +303,62 @@ class _SPAContext:
 
 
 _SPA_CTX = _SPAContext()
+
+
+def _spa_queries(q, k, v, mask, scale, ctx):
+    """Restrict unmasked source caching to eligible generated-image queries."""
+    cache = ctx.cache
+    n_special = cache._n_special_tokens
+    n_query = q.shape[-2]
+    split = cache.query_splits.get(ctx.patch_key)
+    if split is not None:
+        edit, dense = split
+        if edit.numel() + dense.numel() != n_query:
+            raise _SPARecoverable("Query layout differs from the detected patch")
+        n_edit = edit.numel()
+    else:
+        # RDR already selected [special, edit] at the block input.
+        n_edit = n_query - n_special
+    h, w = cache._detect_lat_hw
+    if (n_edit <= 0 or n_edit < ctx.cfg.min_q_tokens
+            or k.shape[-2] - h * w < ctx.cfg.min_saved_kv_tokens
+            or (ctx.cfg.can_use_three_source() and ctx.cfg.all_intervals_one())):
+        raise _SPARecoverable("No useful source reuse")
+
+    dense_mask = None
+    if mask is not None:
+        if mask.dtype != torch.bool or mask.ndim < 2 or mask.shape[-2] != n_query:
+            raise _SPARecoverable("Additive or broadcast attention mask")
+        # A causal timestep row is typical. Check the image rows once per
+        # patch mask, shared across layers. An externally modified mask must
+        # be checked again. Inference tensors have no version counter.
+        prev = cache.mask_checks.get(ctx.patch_key)
+        version = None if mask.is_inference() else mask._version
+        if prev is not None and prev[0] is mask and version is not None and prev[1] == version:
+            unrestricted = prev[2]
+        else:
+            unrestricted = bool(mask[..., n_special:, :].all())
+            cache.mask_checks[ctx.patch_key] = (mask, version, unrestricted)
+        if not unrestricted:
+            raise _SPARecoverable("Restricted image queries require masked SDPA")
+        dense_mask = (mask[..., :n_special, :] if split is None
+                      else mask.index_select(-2, dense))
+
+    if split is None:
+        edit_q, dense_q = q[..., n_special:, :], q[..., :n_special, :]
+    else:
+        edit_q, dense_q = q.index_select(-2, edit), q.index_select(-2, dense)
+    edit_out = _spa_compute(edit_q, k, v, None, scale, ctx)
+    cache.calls += 1
+    if not dense_q.shape[-2]:
+        return edit_out
+    dense_out = _ORIG_SDPA(dense_q, k, v, attn_mask=dense_mask, scale=scale)
+    if split is None:
+        return torch.cat([dense_out, edit_out], dim=-2)
+    out = torch.empty_like(q)
+    out.index_copy_(-2, dense, dense_out)
+    out.index_copy_(-2, edit, edit_out)
+    return out
 
 
 def _spa_compute_three(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
@@ -393,6 +446,8 @@ def _spa_compute_three(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     static_cached_valid = (stream['static_merged'] is not None
                            and len(static_expired) == 0)
 
+    if static_cached_valid:
+        cache.static_hits += 1
     if not static_cached_valid:
         k_static, v_static = _kv_static_all()
         O_static, LSE_static = _attn_with_lse(
@@ -570,6 +625,8 @@ def _spa_compute(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     static_cached_valid = (stream['static_merged'] is not None
                             and len(static_expired) == 0)
 
+    if static_cached_valid:
+        cache.static_hits += 1
     if not static_cached_valid:
         for name in STATIC_SOURCES:
             kv = src_kv[name]
@@ -668,6 +725,7 @@ def _install_spa_hook_on_attn(attn, layer_idx, cache, cfg: SPAConfig):
     if getattr(attn, '_spa_forward_wrapped', False):
         attn._spa_cfg = cfg
         attn._spa_cache_ref = cache
+        attn._spa_cache = {}
         return
 
     attn._pre_spa_forward = attn.forward

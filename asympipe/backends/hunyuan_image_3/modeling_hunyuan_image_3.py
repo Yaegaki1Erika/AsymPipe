@@ -3920,7 +3920,7 @@ __all__ = [
     "HunyuanImage3PreTrainedModel",
     "TimestepEmbedder",
     "UNetDown",
-    "UNetUp"
+    "UNetUp",
     "CachedRoPE",
     "apply_rotary_pos_emb",
     "build_batch_2d_rope",

@@ -42,4 +42,4 @@ torchrun --nproc_per_node="$NUM_GPUS" --master_port="$MASTER_PORT" \
     --prompt "$PROMPT" \
     --save "$SAVE_PATH" \
     --seed "$SEED" \
-    "${EXTRA_ARGS[@]}"
+    "${EXTRA_ARGS[@]}" "$@"

@@ -8,14 +8,13 @@ import math
 import os
 import sys
 import time
-from itertools import accumulate
 from pathlib import Path
 from typing import List, Optional
 
 _THIS_FILE = Path(__file__).resolve()
 _ASYMPIPE_PKG = _THIS_FILE.parent.parent / "asympipe"
 _BACKENDS = _ASYMPIPE_PKG / "backends"
-for _p in (str(_BACKENDS), str(_ASYMPIPE_PKG)):
+for _p in (str(_BACKENDS), str(_ASYMPIPE_PKG), str(_ASYMPIPE_PKG.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -23,6 +22,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from asympipe.parallel.timing import finish_inference, start_inference
 
 
 def parse_args():
@@ -48,19 +48,22 @@ def parse_args():
     p.add_argument("--verbose", type=int, default=2)
     p.add_argument("--infer-align-image-size", action="store_true", default=True)
     p.add_argument("--asympipe-num-patches", type=int, default=None)
-    p.add_argument("--asympipe-warmup", type=int, default=4)
+    p.add_argument("--asympipe-warmup", type=int, default=7)
     p.add_argument("--last-full-steps", type=int, default=1)
     p.add_argument("--middle-full-sync", action="store_true")
     p.add_argument("--cos-thresh", type=float, default=0.91)
-    p.add_argument("--detect-step-b", type=int, default=4)
+    p.add_argument("--detect-step-b", type=int, default=None,
+                   help="Zero-based detection step (default: last warm-up step).")
     p.add_argument("--detect-mask-out", type=str, default=None,
                    help="If set, save the detected edit mask as a B/W image.")
     p.add_argument("--regione-mask-postprocess", action="store_true")
-    p.add_argument("--nonedit-interval", type=int, default=5)
+    p.add_argument("--nonedit-interval", type=int, default=4)
     p.add_argument("--freeze-kv-on-edit", action="store_true")
     p.add_argument("--kv-read-prev-step", action="store_true")
     p.add_argument("--compact-edit-transfer", action="store_true", default=True)
-    p.add_argument("--use-spa", action="store_true", default=True)
+    spa = p.add_mutually_exclusive_group()
+    spa.add_argument("--use-spa", dest="use_spa", action="store_true", default=True)
+    spa.add_argument("--no-spa", dest="use_spa", action="store_false")
     p.add_argument("--spa-text-interval", type=int, default=50)
     p.add_argument("--spa-cond-edit-interval", type=int, default=20)
     p.add_argument("--spa-cond-nonedit-interval", type=int, default=20)
@@ -87,7 +90,17 @@ def parse_args():
     p.add_argument("--bench-output-dir", type=str, default=None)
     p.add_argument("--bench-warmup-samples", type=int, default=1)
     p.add_argument("--bench-skip-existing", action="store_true")
-    return p.parse_args()
+    p.add_argument("--no-rdr", action="store_true", help="Refresh all image tokens every step.")
+    args = p.parse_args()
+    if args.no_rdr:
+        args.nonedit_interval = 1
+    if args.detect_step_b is None:
+        args.detect_step_b = args.asympipe_warmup - 1
+    if args.asympipe_warmup < 1 or args.detect_step_b < 0 or args.nonedit_interval < 1:
+        p.error("Need a warm-up step, a nonnegative detection step and a positive refresh interval.")
+    if args.asympipe_num_patches is not None and args.asympipe_num_patches < 1:
+        p.error("--asympipe-num-patches must be positive")
+    return args
 
 
 _DIST_INITED = False
@@ -102,7 +115,7 @@ def set_reproducibility(enable, global_seed=None, benchmark=None):
         random.seed(global_seed)
         np.random.seed(global_seed)
         torch.manual_seed(global_seed)
-        os.environ["CUBLAS_WORKSPAE_CONFIG"] = ":4096:8"
+        os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     torch.backends.cudnn.benchmark = (not enable) if benchmark is None else benchmark
     torch.backends.cudnn.deterministic = enable
     torch.use_deterministic_algorithms(enable)
@@ -159,6 +172,11 @@ class AsymPipeSPACache:
         self._spa_mode = False
         self._spa_cached_idx = None
         self._n_special_tokens = 1
+        self.query_splits = {}
+        self.mask_checks = {}
+        self.calls = 0
+        self.static_hits = 0
+        self.fallbacks = 0
 
     def get_step_type(self, step_idx: int) -> str:
         return self.current_step_type
@@ -177,31 +195,30 @@ class AsymPipeSPACache:
 
 
 
-class RecvQueue:
-    def __init__(self, buffers, src_rank):
-        self.buffers = buffers
-        self.src_rank = src_rank
-        self.queue = []
-        self.pending = None
+def layer_range(num_layers, rank, world_size):
+    if not 2 <= world_size <= num_layers:
+        raise ValueError(f"Hunyuan pipeline requires 2 to {num_layers} ranks")
+    return rank * num_layers // world_size, (rank + 1) * num_layers // world_size
 
-    def add_task(self, buf_idx):
-        self.queue.append(buf_idx)
 
-    def recv_next(self):
-        if self.pending is not None:
-            self.pending.wait()
-            self.pending = None
-        if len(self.queue) == 0:
-            return
-        idx = self.queue.pop(0)
-        self.pending = dist.irecv(self.buffers[idx], src=self.src_rank)
+def async_policy(step, warmup, detected_at, interval, after_sync=False):
+    """Return (refresh all block outputs, allow SPA on edit queries)."""
+    if detected_at is None or step <= detected_at:
+        return True, False
+    if interval == 1:
+        # RDR is disabled. SPA can still reuse static source contributions.
+        return True, True
+    base = max(warmup, detected_at + 1)
+    refresh = after_sync or (step - base) % interval == 0
+    return refresh, not refresh
 
-    def get_data(self, idx):
-        if self.pending is not None:
-            self.pending.wait()
-            self.pending = None
-        return self.buffers[idx]
 
+def exchange_latents(latents, rank, world_size):
+    """Complete the scheduler feedback before the next input embedding."""
+    if rank == world_size - 1:
+        dist.send(latents.contiguous(), dst=0)
+    elif rank == 0:
+        dist.recv(latents, src=world_size - 1)
 
 
 def build_row_reorder(edit_mask_2d: torch.Tensor, num_patches: int,
@@ -358,9 +375,7 @@ def run_one(args):
         is_last = (rank == world_size - 1)
 
         num_layers = 32
-        layers_per_rank = num_layers // world_size
-        layer_start = rank * layers_per_rank
-        layer_end = min((rank + 1) * layers_per_rank, num_layers)
+        layer_start, layer_end = layer_range(num_layers, rank, world_size)
 
         if is_first:
             pass
@@ -398,6 +413,8 @@ def run_one(args):
             low_cpu_mem_usage=True,
             moe_impl=args.moe_impl, moe_drop_tokens=True,
         )
+        if len(model.model.layers) != num_layers:
+            raise ValueError(f"Expected {num_layers} Hunyuan layers, got {len(model.model.layers)}")
         model.load_tokenizer(args.model_id)
         model.eval()
         model.cached_rope.config = model.config
@@ -509,6 +526,7 @@ def run_one(args):
         VRADetect = _c["VRADetect"]
         dist.barrier()
 
+    started = start_inference(device)
     if is_first:
         image_input = args.image
         if image_input and ',' in image_input:
@@ -740,43 +758,27 @@ def run_one(args):
     cos_step0, sin_step0 = model.cached_rope(
         seqlen_rope, device, rope_image_info=rope_info, position_ids=step0_pos_ids)
 
-    dist.barrier()
-
-    if is_first:
-        start_time = time.time()
-
     cfg_batch = 2
 
     if not is_first:
         recv_buffer_full = torch.zeros(cfg_batch, step0_seq_len, hidden_dim,
                                         dtype=torch.bfloat16, device=device)
 
-    if is_first:
-        recv_patch_buffers = [
-            torch.zeros(1, shape_info[2].item(), ph, latent_w_all,
-                        dtype=latent_feedback_dtype, device=device)
-            for ph in patches_height_list
-        ]
-    else:
+    if not is_first:
         recv_patch_buffers = [
             torch.zeros(cfg_batch, n_special + tpp, hidden_dim,
                         dtype=torch.bfloat16, device=device)
             for tpp in tokens_per_patch
         ]
-    if is_last:
-        last_patch_hs_buffers = recv_patch_buffers
 
     torch.set_grad_enabled(False)
     warmup_steps = args.asympipe_warmup
     last_full_steps = max(int(args.last_full_steps), 0)
 
-    min_warmup_for_detect = int(args.detect_step_b) + 1
-    if warmup_steps < min_warmup_for_detect and not args.unetup_gather:
-        if is_first:
-            pass
-        warmup_steps = min_warmup_for_detect
-    elif is_first and warmup_steps < min_warmup_for_detect:
-        pass
+    if is_first:
+        print(f"[AsymPipe] warmup={warmup_steps} detect={args.detect_step_b} "
+              f"tau={args.cos_thresh} interval={args.nonedit_interval} "
+              f"spa={args.use_spa} reorder={args.row_reorder}")
 
     from hunyuan_image_3.modeling_hunyuan_image_3 import HunyuanStaticCache
     local_kv_cache = HunyuanStaticCache(
@@ -850,7 +852,6 @@ def run_one(args):
     for tpp in tokens_per_patch:
         tok_ranges.append((_off, _off + tpp))
         _off += tpp
-    h_offsets = [0] + list(accumulate(patches_height_list))
 
     def _maybe_broadcast_and_build_two_zone(current_step: int):
         nonlocal _asympipe_skip_ready, asympipe_ready_step, partition_active
@@ -1038,6 +1039,13 @@ def run_one(args):
             tpp = tokens_per_patch[pidx]
             patch_idx_all.append(torch.arange(n_special + tpp, device=device))
             patch_idx_edit.append(torch.cat([special_idx, n_special + patch_edit_local[pidx]]))
+            if spa_cache is not None and args.nonedit_interval == 1:
+                # With RDR disabled, cache only edit queries. Special and
+                # non-edit queries still use dense attention.
+                spa_cache.query_splits[pidx] = (
+                    n_special + patch_edit_local[pidx],
+                    torch.cat([special_idx, n_special + patch_nonedit_local[pidx]]),
+                )
 
         def _build_subset(base_cos, base_sin, base_pos, base_am, idx):
             c = base_cos[:, idx, :]
@@ -1068,15 +1076,7 @@ def run_one(args):
 
         _asympipe_skip_ready = True
         asympipe_ready_step = int(current_step)
-        if is_first:
-            n_edit = int(reordered_edit_mask.sum().item())
-            n_all = reordered_edit_mask.numel()
-            for pidx in range(num_patches):
-                pass
         return True
-
-    src_rank = (world_size - 1) if is_first else (rank - 1)
-    recv_queue = RecvQueue(recv_patch_buffers, src_rank)
 
     if world_size > 1:
         _warm_buf = torch.zeros(1, dtype=torch.bfloat16, device=device)
@@ -1110,35 +1110,6 @@ def run_one(args):
                 or (_step >= n_steps - last_full_steps)
                 or _is_forced_middle_full(_step))
 
-    async_steps = [s for s in async_slot_steps if not _is_forced_middle_full(s)]
-
-    def _async_compute_case_for_step(_step: int) -> str:
-        detect_step = int(args.detect_step_b)
-        refresh_base = max(warmup_steps, detect_step + 1)
-        if _step < refresh_base:
-            return "all"
-        _steps_since_step = _step - refresh_base
-        return "all" if (_steps_since_step % args.nonedit_interval == 0) else "edit"
-
-    n_async_steps = len(async_steps)
-    if n_async_steps <= 0:
-        if is_first:
-            pass
-    rank0_patch_recv_steps = [s for s in async_steps if s > 0 and not _is_sync_step(s - 1)]
-    if is_first:
-        recv_task_steps = rank0_patch_recv_steps
-    elif args.compact_edit_transfer:
-        recv_task_steps = [s for s in async_steps if _async_compute_case_for_step(s) != "edit"]
-    else:
-        recv_task_steps = async_steps
-    recv_timesteps = len(recv_task_steps)
-    for _ in range(recv_timesteps):
-        for pidx in range(num_patches):
-            recv_queue.add_task(pidx)
-    first_async_recv_posted = False
-
-    model_inputs_nonfirst = None
-    mk_device_nonfirst = None
     cos_nonfirst = None
     sin_nonfirst = None
     nonfirst_attn_mask = None
@@ -1153,12 +1124,13 @@ def run_one(args):
         step_start = time.time()
         t = timesteps[step_i]
         is_first_step = (step_i == 0)
-        is_last_step = (step_i == n_steps - 1)
         is_sync = _is_sync_step(step_i)
-        if spa_cache is not None:
-            spa_cache.set_step(step_i, "full" if is_sync else "cache")
-
         if is_sync:
+            if spa_cache is not None:
+                spa_cache.set_step(step_i, "full")
+                if _is_forced_middle_full(step_i):
+                    for idx in range(layer_start, layer_end):
+                        model.model.layers[idx].self_attn._spa_cache = {}
             if is_first:
                 latent_model_input = torch.cat([latents, latents], dim=0)
                 latent_model_input = scheduler.scale_model_input(latent_model_input, t)
@@ -1311,7 +1283,6 @@ def run_one(args):
                 for name in ['vision_model', 'vision_aligner']:
                     if hasattr(model, name):
                         setattr(model, name, None)
-                mk_device_nonfirst = mk_device
                 del dummy_output, model_inputs
 
             if is_first_step:
@@ -1380,237 +1351,17 @@ def run_one(args):
             step_time = time.time() - step_start
             serial_times.append(step_time)
             if is_first:
-                if step_i < warmup_steps:
-                    tag = "warmup"
-                elif _is_forced_middle_full(step_i):
-                    tag = "middle-full"
-                else:
-                    tag = "final-full"
                 print(f"[step] {step_i + 1}/{n_steps}", flush=True)
 
-            if is_first:
-                det_flag = torch.tensor([1 if vra.done else 0], device=device, dtype=torch.long)
-            else:
-                det_flag = torch.zeros(1, device=device, dtype=torch.long)
-            dist.broadcast(det_flag, src=0)
-
-            if det_flag.item() == 1 and not _asympipe_skip_ready:
-                edit_mask_for_broadcast = None
-                if is_first:
-                    if vra.lat_hw is None or vra.edit_mask_flat is None:
-                        raise RuntimeError("VRA detection finished but mask is missing")
-                    detect_hw_rank0 = (int(vra.lat_hw[0]), int(vra.lat_hw[1]))
-                    edit_mask_for_broadcast = vra.edit_mask_flat.cpu().to(torch.bool)
-                    if args.regione_mask_postprocess:
-                        before_n = int(edit_mask_for_broadcast.sum().item())
-                        mask_2d = edit_mask_for_broadcast.reshape(
-                            detect_hw_rank0[0], detect_hw_rank0[1]).float()
-                        edit_mask_for_broadcast = regione_remove_scattered_points(
-                            mask_2d).flatten().cpu().to(torch.bool)
-                        after_n = int(edit_mask_for_broadcast.sum().item())
-                    _hw = torch.tensor(list(detect_hw_rank0), device=device, dtype=torch.long)
-                    _n = torch.tensor([edit_mask_for_broadcast.numel()],
-                                      device=device, dtype=torch.long)
-                else:
-                    _hw = torch.zeros(2, device=device, dtype=torch.long)
-                    _n = torch.zeros(1, device=device, dtype=torch.long)
-                dist.broadcast(_hw, src=0)
-                dist.broadcast(_n, src=0)
-
-                if is_first:
-                    assert edit_mask_for_broadcast is not None
-                    _m = edit_mask_for_broadcast.to(device=device, dtype=torch.uint8).contiguous()
-                else:
-                    _m = torch.zeros(_n.item(), device=device, dtype=torch.uint8)
-                dist.broadcast(_m, src=0)
-
-                detect_hw = (_hw[0].item(), _hw[1].item())
-                edit_mask_flat = _m.cpu().to(torch.bool)
-                if not is_first:
-                    vra.attach_from_broadcast(edit_mask_flat, detect_hw)
-                if spa_cache is not None:
-                    spa_cache.attach_detection(edit_mask_flat, detect_hw)
-
-                if is_first and args.detect_mask_out:
-                    try:
-                        import numpy as np
-                        from PIL import Image as PILImage
-                        mh, mw = detect_hw
-                        mask_uint8 = (edit_mask_flat.reshape(mh, mw).numpy().astype(np.uint8) * 255)
-                        mask_img = PILImage.fromarray(mask_uint8, mode="L")
-                        target_wh = None
-                        try:
-                            ph_total = int(sum(patches_height_list))
-                            ow = int(token_w_all * patch_size)
-                            oh = int(ph_total * patch_size)
-                            if ow > 0 and oh > 0:
-                                target_wh = (ow, oh)
-                        except Exception as _e_res:
-                            pass
-                        if target_wh is None:
-                            try:
-                                s = str(args.image_size).lower().replace(" ", "")
-                                ow, oh = [int(x) for x in s.split("x")]
-                                target_wh = (ow, oh)
-                            except Exception as _e_is:
-                                target_wh = None
-                        if target_wh is None and args.image is not None:
-                            try:
-                                with PILImage.open(args.image) as _im:
-                                    target_wh = _im.size
-                            except Exception:
-                                target_wh = None
-                        if target_wh is not None:
-                            mask_img = mask_img.resize(target_wh, PILImage.NEAREST)
-                        out_mask = Path(args.detect_mask_out)
-                        out_mask.parent.mkdir(parents=True, exist_ok=True)
-                        mask_img.save(out_mask)
-                    except Exception as e:
-                        pass
-
-                if args.row_reorder:
-                    edit_mask_2d = edit_mask_flat.reshape(detect_hw[0], detect_hw[1]).to(device)
-                    orig_token_heights = [ph // patch_size for ph in patches_height_list]
-                    reorg_row_order, restore_row_order, _ = build_row_reorder(
-                        edit_mask_2d, num_patches, orig_token_heights)
-
-                    latent_reorg_row_order = []
-                    for tr in reorg_row_order.tolist():
-                        for dp in range(patch_size):
-                            latent_reorg_row_order.append(tr * patch_size + dp)
-                    latent_reorg_row_order_t = torch.tensor(
-                        latent_reorg_row_order, dtype=torch.long, device=device)
-                    latent_restore_row_order = torch.zeros_like(latent_reorg_row_order_t)
-                    for new_pos, orig_row in enumerate(latent_reorg_row_order):
-                        latent_restore_row_order[orig_row] = new_pos
-
-                    row_assignments: List[List[int]] = [[] for _ in range(num_patches)]
-                    offset = 0
-                    for p in range(num_patches):
-                        ph_tok = orig_token_heights[p]
-                        row_assignments[p] = reorg_row_order[offset:offset + ph_tok].tolist()
-                        offset += ph_tok
-
-                    patch_token_indices: List[List[int]] = []
-                    for p in range(num_patches):
-                        idx = []
-                        for r in row_assignments[p]:
-                            idx.extend(range(r * token_w_all, (r + 1) * token_w_all))
-                        patch_token_indices.append(idx)
-
-                    reorder_cos_patches = []
-                    reorder_sin_patches = []
-                    reorder_patch_pos_ids = []
-                    reorder_patch_am = []
-                    for pidx in range(num_patches):
-                        idx = patch_token_indices[pidx]
-                        idx_t = (n_special + torch.tensor(idx, dtype=torch.long, device=device))
-                        reorder_patch_pos_ids.append(torch.cat([
-                            nf_pos_ids[:, :n_special],
-                            nf_pos_ids.index_select(1, idx_t)
-                        ], dim=1))
-                        reorder_cos_patches.append(torch.cat([
-                            cos_nonfirst[:, :n_special, :],
-                            cos_nonfirst.index_select(1, idx_t)
-                        ], dim=1))
-                        reorder_sin_patches.append(torch.cat([
-                            sin_nonfirst[:, :n_special, :],
-                            sin_nonfirst.index_select(1, idx_t)
-                        ], dim=1))
-                        if nonfirst_attn_mask is not None:
-                            reorder_patch_am.append(torch.cat([
-                                nonfirst_attn_mask[:, :, :n_special, :],
-                                nonfirst_attn_mask.index_select(2, idx_t)
-                            ], dim=2))
-                        else:
-                            reorder_patch_am.append(None)
-
-                    reorg_token_order = []
-                    for p in range(num_patches):
-                        reorg_token_order.extend(patch_token_indices[p])
-                    reorg_token_order_t = torch.tensor(
-                        reorg_token_order, dtype=torch.long, device=device)
-                    restore_token_order = torch.zeros(n_image_tokens, dtype=torch.long,
-                                                      device=device)
-                    for new_pos, orig_idx in enumerate(reorg_token_order):
-                        restore_token_order[orig_idx] = new_pos
-
-                    reordered_edit_mask = edit_mask_flat[reorg_token_order_t.cpu()]
-                    partition_active = True
-                    if is_first:
-                        edits_per_patch = []
-                        off = 0
-                        for p in range(num_patches):
-                            tpp = tokens_per_patch[p]
-                            edits_per_patch.append(int(reordered_edit_mask[off:off + tpp].sum().item()))
-                            off += tpp
-                else:
-                    reordered_edit_mask = edit_mask_flat
-                    partition_active = False
-
-                patch_edit_local = []
-                patch_nonedit_local = []
-                for pidx in range(num_patches):
-                    ts, te = tok_ranges[pidx]
-                    patch_bit = reordered_edit_mask[ts:te]
-                    patch_edit_local.append(patch_bit.nonzero(as_tuple=True)[0].to(device))
-                    patch_nonedit_local.append((~patch_bit).nonzero(as_tuple=True)[0].to(device))
-
-                special_idx = torch.arange(n_special, device=device)
-                patch_idx_all = []
-                patch_idx_edit = []
-                for pidx in range(num_patches):
-                    tpp = tokens_per_patch[pidx]
-                    patch_idx_all.append(torch.arange(n_special + tpp, device=device))
-                    patch_idx_edit.append(torch.cat(
-                        [special_idx, n_special + patch_edit_local[pidx]]))
-
-                def _build_subset(base_cos, base_sin, base_pos, base_am, idx):
-                    c = base_cos[:, idx, :]
-                    s = base_sin[:, idx, :]
-                    p = base_pos[:, idx]
-                    a = base_am[:, :, idx, :] if base_am is not None else None
-                    return c, s, p, a
-
-                _base_cos = reorder_cos_patches if partition_active else precomputed_cos_patches
-                _base_sin = reorder_sin_patches if partition_active else precomputed_sin_patches
-                _base_pos = reorder_patch_pos_ids if partition_active else precomputed_patch_pos_ids
-                _base_am = reorder_patch_am if partition_active else precomputed_patch_am
-                pre_edit = []
-                for pidx in range(num_patches):
-                    pre_edit.append(_build_subset(
-                        _base_cos[pidx], _base_sin[pidx],
-                        _base_pos[pidx], _base_am[pidx],
-                        patch_idx_edit[pidx]))
-
-                layer_output_cache = {idx: [None] * num_patches
-                                      for idx in range(layer_start, layer_end)}
-                if args.compact_edit_transfer and not is_first:
-                    recv_patch_edit_buffers = [
-                        torch.zeros(cfg_batch, idx.numel(), hidden_dim,
-                                    dtype=torch.bfloat16, device=device)
-                        for idx in patch_idx_edit
-                    ]
-
-                _asympipe_skip_ready = True
-                asympipe_ready_step = int(step_i)
-                if is_first:
-                    n_edit = int(reordered_edit_mask.sum().item())
-                    n_all = reordered_edit_mask.numel()
-                    for pidx in range(num_patches):
-                        pass
-
+            _maybe_broadcast_and_build_two_zone(step_i)
             continue
 
-        if not _asympipe_skip_ready or asympipe_ready_step is None:
-            _do_full = True
-        else:
-            refresh_base = max(warmup_steps, int(asympipe_ready_step) + 1)
-            _steps_since = step_i - refresh_base
-            _do_full = (_steps_since < 0) or (_steps_since % args.nonedit_interval == 0)
+        _do_full, allow_spa = async_policy(
+            step_i, warmup_steps, asympipe_ready_step, args.nonedit_interval,
+            after_sync=_is_sync_step(step_i - 1))
         _compute_case = "all" if _do_full else "edit"
         if spa_cache is not None:
-            spa_cache.set_step(step_i, "full" if _compute_case == "all" else "cache")
+            spa_cache.set_step(step_i, "cache" if allow_spa else "full")
         _cos_patches = reorder_cos_patches if partition_active else precomputed_cos_patches
         _sin_patches = reorder_sin_patches if partition_active else precomputed_sin_patches
         _patch_pos_ids = reorder_patch_pos_ids if partition_active else precomputed_patch_pos_ids
@@ -1665,20 +1416,13 @@ def run_one(args):
                 full_hs_pipe = full_hs
 
         if is_last:
-            patch_latents_local = list(latents_local.split(patches_height_list, dim=2))
+            if not args.unetup_gather:
+                patch_latents_local = list(latents_local.split(patches_height_list, dim=2))
             patch_hs_list: List[Optional[torch.Tensor]] = [None] * num_patches
-
-        prev_is_sync = (step_i == 0) or _is_sync_step(step_i - 1)
-        next_is_sync = (step_i + 1 >= n_steps) or _is_sync_step(step_i + 1)
-        is_first_async_timestep = prev_is_sync
-        is_last_async_timestep = next_is_sync
 
         send_works = []
         send_payloads = []
-
-        latents_next_natural = None
-        if is_first and not is_first_async_timestep:
-            latents_next_natural = torch.empty_like(latents)
+        pending_recv = None
 
         for patch_idx in range(num_patches):
             tok_start, tok_end = tok_ranges[patch_idx]
@@ -1695,26 +1439,15 @@ def run_one(args):
                 and _ci is not None)
             hidden_states = None
 
-            if is_first and is_first_async_timestep:
-                pass
-            elif compact_edit_transfer and not is_first:
-                hidden_states = recv_patch_edit_buffers[patch_idx]
-                dist.recv(hidden_states, src=rank - 1)
-            else:
-                if recv_queue.pending is None:
-                    recv_queue.recv_next()
-                recv_queue.get_data(patch_idx)
-
-                if is_first:
-                    h_offset = h_offsets[patch_idx]
-                    latents_next_natural[:, :,
-                        h_offset:h_offset + patches_height_list[patch_idx], :] = \
-                        recv_patch_buffers[patch_idx]
-                else:
-                    hidden_states = recv_patch_buffers[patch_idx]
-
+            if not is_first:
+                buffers = recv_patch_edit_buffers if compact_edit_transfer else recv_patch_buffers
+                hidden_states = buffers[patch_idx]
+                if pending_recv is None:
+                    pending_recv = dist.irecv(hidden_states, src=rank - 1)
+                pending_recv.wait()
+                pending_recv = None
                 if not is_last_patch:
-                    recv_queue.recv_next()
+                    pending_recv = dist.irecv(buffers[patch_idx + 1], src=rank - 1)
 
             cos_patch = _cos_patches[patch_idx]
             sin_patch = _sin_patches[patch_idx]
@@ -1766,7 +1499,6 @@ def run_one(args):
 
                 if is_last:
                     if args.unetup_gather:
-                        torch.cuda.synchronize()
                         patch_hs_list[patch_idx] = hidden_states.detach().clone()
                     else:
                         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
@@ -1789,8 +1521,6 @@ def run_one(args):
                         if not is_last_patch:
                             scheduler._step_index = saved_step_index
 
-                        if not is_last_async_timestep:
-                            dist.isend(patch_latents_local[patch_idx].contiguous(), dst=0)
                 else:
                     send_hs = (hidden_states[:, _ci, :].contiguous()
                                if compact_edit_transfer else hidden_states.contiguous())
@@ -1813,9 +1543,6 @@ def run_one(args):
                     if _k is not None and _v is not None:
                         frozen_kv_k[_li] = _k.detach().clone()
                         frozen_kv_v[_li] = _v.detach().clone()
-
-        if is_first and not is_first_async_timestep:
-            latents[:, :, :, :] = latents_next_natural
 
         if is_last:
             if args.unetup_gather:
@@ -1855,21 +1582,12 @@ def run_one(args):
                 if want_vc_async:
                     dist.send(pred_full.contiguous().to(torch.bfloat16), dst=0)
                     dist.send(pre_latents_for_vc.contiguous().to(latent_feedback_dtype), dst=0)
-                patch_latents_local = list(latents_local.split(patches_height_list, dim=2))
-
-                if not is_last_async_timestep:
-                    for patch_idx in range(num_patches):
-                        dist.isend(patch_latents_local[patch_idx].contiguous(), dst=0)
-                else:
-                    dist.send(latents_local.contiguous(), dst=0)
             else:
                 latents_local_reordered = torch.cat(patch_latents_local, dim=2)
                 if partition_active:
                     latents_local = latents_local_reordered[:, :, latent_restore_row_order, :]
                 else:
                     latents_local = latents_local_reordered
-                if is_last_async_timestep:
-                    dist.send(latents_local.contiguous(), dst=0)
 
         if args.unetup_gather and world_size > 1 and not is_last:
             dist.barrier()
@@ -1891,13 +1609,8 @@ def run_one(args):
             if vra.done:
                 pass
 
-        if is_first and is_last_async_timestep and world_size > 1:
-            if latents.dtype != latent_feedback_dtype:
-                _latents_final = torch.empty_like(latents, dtype=latent_feedback_dtype)
-                dist.recv(_latents_final, src=world_size - 1)
-                latents = _latents_final
-            else:
-                dist.recv(latents, src=world_size - 1)
+        if step_i + 1 < n_steps and (is_first or is_last):
+            exchange_latents(latents if is_first else latents_local, rank, world_size)
 
         _maybe_broadcast_and_build_two_zone(step_i)
 
@@ -1920,10 +1633,11 @@ def run_one(args):
         _orig_is_initialized = _dist.is_initialized
         _dist.is_initialized = lambda: False
 
-        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=True):
-            image = model.vae.decode(latents_final, return_dict=False, generator=None)[0]
-
-        _dist.is_initialized = _orig_is_initialized
+        try:
+            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=True):
+                image = model.vae.decode(latents_final, return_dict=False, generator=None)[0]
+        finally:
+            _dist.is_initialized = _orig_is_initialized
 
         if hasattr(model.vae, "ffactor_temporal"):
             image = image.squeeze(2)
@@ -1934,14 +1648,18 @@ def run_one(args):
         images_out = image_processor.postprocess(image.float(), output_type="pil",
                                                   do_denormalize=do_denormalize)
 
+    elapsed = finish_inference(started, device)
+    if is_last:
         Path(args.save).parent.mkdir(parents=True, exist_ok=True)
         images_out[0].save(args.save)
 
     if is_first:
-        elapsed = time.time() - start_time
+        if spa_cache is not None:
+            print(f"[AsymPipe] rank 0 SPA calls={spa_cache.calls} "
+                  f"static_hits={spa_cache.static_hits} fallbacks={spa_cache.fallbacks}")
         avg_sync = sum(serial_times) / len(serial_times) if serial_times else 0.0
         avg_async = sum(async_times) / len(async_times) if async_times else 0.0
-        print(f"[AsymPipe] Total: {elapsed:.1f}s")
+        print(f"[AsymPipe] End-to-end: {elapsed:.3f}s")
         if avg_sync > 0 and avg_async > 0:
             pass
 

@@ -27,6 +27,9 @@ for _p in (str(_REPO_ROOT), str(_BACKENDS), str(_ASYMPIPE_PKG)):
         sys.path.insert(0, _p)
 
 
+from asympipe.parallel.timing import finish_inference, start_inference
+
+
 def parse_args():
     p = argparse.ArgumentParser(
         description="Multi-GPU AsymPipe runner for Qwen-Image-Edit(-Plus).")
@@ -53,7 +56,7 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--dtype", default="bf16",
                    choices=["bf16", "bfloat16", "fp16", "float16", "fp32", "float32"])
-    p.add_argument("--asympipe-warmup", type=int, default=10)
+    p.add_argument("--asympipe-warmup", type=int, default=9)
     p.add_argument("--asympipe-tail-warmup", type=int, default=3)
     p.add_argument("--middle-full-sync", nargs="?", const="auto", default="-1")
     p.add_argument("--asympipe-num-patches", type=int, default=None)
@@ -62,22 +65,42 @@ def parse_args():
     p.add_argument("--disable-async", action="store_true")
     p.add_argument("--detect-method", type=str, default="velocity_cos",
                    choices=["velocity_cos"])
-    p.add_argument("--detect-step", type=int, default=10)
-    p.add_argument("--cos-thresh", type=float, default=0.95)
+    p.add_argument("--detect-step", type=int, default=None,
+                   help="Zero-based detection step (default: last warm-up step).")
+    p.add_argument("--cos-thresh", type=float, default=0.96)
     p.add_argument("--detect-save", type=str, default=None,
                    help="Output path for the detection mask (grayscale PNG).")
     p.add_argument("--asympipe-cold-interval", type=int, default=3)
-    p.add_argument("--row-reorder", action="store_true", default=True)
+    p.add_argument("--row-reorder", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--row-reorder-mode", default="block_lpt",
                    choices=["lpt", "block_lpt"])
     p.add_argument("--row-block-size", type=int, default=4)
-    p.add_argument("--use-spa", action="store_true", default=True)
+    spa = p.add_mutually_exclusive_group()
+    spa.add_argument("--use-spa", dest="use_spa", action="store_true", default=True)
+    spa.add_argument("--no-spa", dest="use_spa", action="store_false")
     p.add_argument("--spa-text-interval", type=int, default=5)
     p.add_argument("--spa-cond-interval", type=int, default=2)
     p.add_argument("--spa-gen-interval", type=int, default=1)
     p.add_argument("--spa-verbose", action="store_true", default=False)
     p.add_argument("--verbose", type=int, default=1)
-    return p.parse_args()
+    p.add_argument("--no-rdr", action="store_true", help="Refresh all image tokens every step.")
+    args = p.parse_args()
+    if args.no_rdr:
+        args.asympipe_cold_interval = 1
+    if args.detect_step is None:
+        args.detect_step = max(0, args.asympipe_warmup - 1)
+    if args.detect_step < 0 or args.asympipe_cold_interval < 0:
+        p.error("Detection step and refresh interval must be nonnegative.")
+    if args.asympipe_num_patches is not None and args.asympipe_num_patches < 1:
+        p.error("--asympipe-num-patches must be positive")
+    return args
+
+
+def combine_cfg(positive, negative, scale):
+    combined = negative + scale * (positive - negative)
+    pos_norm = torch.norm(positive, dim=-1, keepdim=True)
+    norm = torch.norm(combined, dim=-1, keepdim=True)
+    return combined * (pos_norm / norm.masked_fill(norm == 0, 1))
 
 
 def _resolve_dtype(name: str) -> torch.dtype:
@@ -106,6 +129,8 @@ class QwenKVCache:
         self._kv_refresh_step = True
         self.pending_img_patches: list[list[tuple[slice, Any, Any]]] = [list() for _ in range(num_layers)]
         self.block_output = {}
+        # Entries belong to one sample and one CFG branch, just like KV.
+        self.spa_by_layer = [{} for _ in range(num_layers)]
 
         self._joint_k_scratch = None
         self._joint_v_scratch = None
@@ -201,7 +226,26 @@ class QwenKVCache:
     def get(self, layer_idx: int):
         return self.entries[layer_idx]
 
+    def invalidate_partials(self):
+        self.block_output.clear()
+        for stream in self.spa_by_layer:
+            stream.clear()
+
+    def permute_generated(self, order):
+        n = order.numel()
+        for entry in self.entries:
+            if entry is None:
+                continue
+            for name in ("img_k", "img_v"):
+                x = entry[name]
+                reordered = x[:, :n].index_select(1, order)
+                if x.shape[1] > n:
+                    reordered = torch.cat((reordered, x[:, n:]), dim=1)
+                entry[name] = reordered
+        self.invalidate_partials()
+
     def clear(self):
+        self.invalidate_partials()
         for i in range(len(self.entries)):
             self.entries[i] = None
             self.pending_img_patches[i] = []
@@ -229,7 +273,6 @@ class AsymPipeQwenAttnProcessor:
         attention_mask: torch.Tensor = None,
         image_rotary_emb: torch.Tensor = None,
     ):
-        import torch.nn.functional as F
         from diffusers.models.transformers.transformer_qwenimage import (
             apply_rotary_emb_qwen,
         )
@@ -330,6 +373,13 @@ class AsymPipeQwenAttnProcessor:
                     _edit_slots = _off_fresh + edit_idx_in_patch
                     joint_key[:, _edit_slots] = img_key_fresh
                     joint_value[:, _edit_slots] = img_value
+                    if cache.update_mode != "refresh_frozen" or cache._kv_refresh_step:
+                        k_patch = joint_key[:, _off_fresh:_off_post]
+                        v_patch = joint_value[:, _off_fresh:_off_post]
+                        # Deferred entries must outlive the reusable scratch.
+                        if cache.update_mode != "asympipe":
+                            k_patch, v_patch = k_patch.clone(), v_patch.clone()
+                        cache.record_pending_patch(layer_idx, patch_slice, k_patch, v_patch)
                 if patch_slice.stop < _full_img_seq:
                     joint_key[:, _off_post:].copy_(
                         img_k_cache[:, patch_slice.stop:])
@@ -338,11 +388,9 @@ class AsymPipeQwenAttnProcessor:
 
             _spa_ctx = getattr(attn, "_pf_spa_ctx", None)
             if _spa_ctx is not None and _spa_ctx.cfg is not None \
-                    and _spa_ctx.cfg.enabled:
-                from asympipe.backends.qwen_image_edit.spa_attn import (
-                    spa_attention, ensure_module_cache,
-                )
-                _spa_ctx.module_cache = ensure_module_cache(attn)
+                    and _spa_ctx.cfg.enabled and attention_mask is None:
+                from asympipe.backends.qwen_image_edit.spa_attn import spa_attention
+                _spa_ctx.module_cache = cache.spa_by_layer[layer_idx]
                 _spa_ctx.layer_idx = layer_idx
                 _spa_ctx.txt_seq = int(txt_key_cached.shape[1])
                 _spa_ctx.cond_seq = int(img_k_cache.shape[1]) - int(_spa_ctx.gen_seq)
@@ -740,6 +788,10 @@ def run_local_blocks_cold_skip(transformer, layer_start, layer_end,
         block = transformer.transformer_blocks[i]
         key = (i, patch_idx)
         has_cached = key in cache.block_output
+        if (not is_refresh_step and has_cached and edit_idx_in_patch is not None
+                and edit_idx_in_patch.numel() == 0):
+            hidden_states = cache.block_output[key]
+            continue
         use_subset = (not is_refresh_step) and has_cached and (
             edit_idx_in_patch is not None and edit_idx_in_patch.numel() > 0
         )
@@ -923,7 +975,7 @@ def compute_velocity_cos_signal(pred, latents_pre, image_latents,
         raise RuntimeError(
             f"velocity_cos: gen_hw={gen_hw} product {gen_h * gen_w} != gen seq {gen_len}.")
 
-    if cond.shape[1] != gen_len:
+    if cond.shape[1] != gen_len or (cond_hw is not None and tuple(cond_hw) != (gen_h, gen_w)):
         if cond_hw is None:
             cond_side = int(cond.shape[1] ** 0.5)
             if cond_side * cond_side != cond.shape[1]:
@@ -978,19 +1030,16 @@ def derive_patch_rows(latents_img_seq_len: int, img_h_tokens: int, img_w_tokens:
     assert latents_img_seq_len == img_h_tokens * img_w_tokens, (
         f"latent seq len {latents_img_seq_len} != H_tok*W_tok "
         f"({img_h_tokens}*{img_w_tokens}={img_h_tokens*img_w_tokens})")
-    rows_per_patch = max(1, img_h_tokens // num_patches)
+    if num_patches < 1 or img_h_tokens < 1 or img_w_tokens < 1:
+        raise ValueError("Patch count and token grid dimensions must be positive")
+    num_patches = min(num_patches, img_h_tokens)
+    rows, extra = divmod(img_h_tokens, num_patches)
     slices = []
     start = 0
     for p in range(num_patches):
-        if p == num_patches - 1:
-            end_row = img_h_tokens
-        else:
-            end_row = start // img_w_tokens + rows_per_patch
-            end_row = min(end_row, img_h_tokens)
-        end = end_row * img_w_tokens
+        end = start + (rows + int(p < extra)) * img_w_tokens
         slices.append(slice(start, end))
         start = end
-    slices = [s for s in slices if s.stop > s.start]
     return slices
 
 
@@ -1012,12 +1061,9 @@ def build_row_reorder_indices(edit_mask_1d: torch.Tensor, H_tok: int, W_tok: int
     preserves more spatial locality while still distributing edit-heavy regions
     across patches. A row_block_size of 4 is a practical 64x64-token default.
     """
-    assert H_tok % num_patches == 0, (
-        f"build_row_reorder_indices: H_tok={H_tok} must be divisible by "
-        f"num_patches={num_patches} — sync/async forward assume equal-sized "
-        f"patches."
-    )
-    rows_per_patch = H_tok // num_patches
+    slices = derive_patch_rows(H_tok * W_tok, H_tok, W_tok, num_patches)
+    capacities = [(s.stop - s.start) // W_tok for s in slices]
+    num_patches = len(capacities)
 
     edit_mask_2d = edit_mask_1d.reshape(H_tok, W_tok)
     row_edit_count = edit_mask_2d.sum(dim=1).to(torch.long).tolist()
@@ -1025,13 +1071,10 @@ def build_row_reorder_indices(edit_mask_1d: torch.Tensor, H_tok: int, W_tok: int
     if mode == "block_lpt":
         import math
         req_bs = max(1, int(row_block_size))
-        max_bs = max(1, rows_per_patch)
-        bs = min(req_bs, max_bs)
-        if rows_per_patch % bs != 0 or H_tok % bs != 0:
-            g = math.gcd(rows_per_patch, H_tok)
-            candidates = [d for d in range(1, g + 1)
-                          if g % d == 0 and d <= bs]
-            bs = max(candidates) if candidates else 1
+        # A block must divide every patch height. Adjacent uneven heights
+        # have gcd 1, so these inputs use single-row balancing.
+        g = math.gcd(*capacities)
+        bs = max(d for d in range(1, min(g, req_bs) + 1) if g % d == 0)
 
         blocks = []
         for start in range(0, H_tok, bs):
@@ -1042,7 +1085,7 @@ def build_row_reorder_indices(edit_mask_1d: torch.Tensor, H_tok: int, W_tok: int
 
         patch_rows: list[list[int]] = [[] for _ in range(num_patches)]
         patch_load: list[int] = [0] * num_patches
-        patch_cap: list[int] = [rows_per_patch] * num_patches
+        patch_cap = capacities.copy()
         for rows, load, _start in blocks:
             need = len(rows)
             candidates = [p for p in range(num_patches) if patch_cap[p] >= need]
@@ -1067,7 +1110,7 @@ def build_row_reorder_indices(edit_mask_1d: torch.Tensor, H_tok: int, W_tok: int
             load, p = heapq.heappop(heap)
             patch_rows[p].append(orig_row)
             patch_load[p] = load + row_edit_count[orig_row]
-            if len(patch_rows[p]) < rows_per_patch:
+            if len(patch_rows[p]) < capacities[p]:
                 heapq.heappush(heap, (patch_load[p], p))
 
     for p in range(num_patches):
@@ -1081,14 +1124,8 @@ def build_row_reorder_indices(edit_mask_1d: torch.Tensor, H_tok: int, W_tok: int
     restore_t = torch.zeros(H_tok * W_tok, dtype=torch.long, device=device)
     restore_t[reorg_t] = torch.arange(H_tok * W_tok, device=device, dtype=torch.long)
 
-    patch_slices_new: list[slice] = []
-    start_tok = 0
-    for p in range(num_patches):
-        plen = len(patch_rows[p]) * W_tok
-        patch_slices_new.append(slice(start_tok, start_tok + plen))
-        start_tok += plen
+    return reorg_t, restore_t, slices, patch_rows
 
-    return reorg_t, restore_t, patch_slices_new, patch_rows
 
 def main():
     args = parse_args()
@@ -1146,9 +1183,8 @@ def main():
 
     dist.barrier()
 
-    def _run_current_args(*, save_output: bool = True):
-        if is_first:
-            from qwen_image_edit.pipeline_qwenimage_edit import calculate_shift, retrieve_timesteps
+    def _run_current_args():
+        started = start_inference(device)
         images = []
         if is_first:
             for p in args.image.split(","):
@@ -1333,9 +1369,16 @@ def main():
 
         num_layers = len(transformer.transformer_blocks)
         kv_cache = QwenKVCache(num_layers, update_mode=args.kv_update_mode)
+        neg_cache = (QwenKVCache(num_layers, update_mode=args.kv_update_mode)
+                     if do_true_cfg else None)
+        branches = (kv_cache, neg_cache) if do_true_cfg else (kv_cache,)
         install_asympipe_processor(transformer, kv_cache)
-        if is_first:
-            pass
+        local_attns = [transformer.transformer_blocks[i].attn
+                       for i in range(layer_start, layer_end)]
+
+        def bind_branch(branch):
+            for attn in local_attns:
+                attn._pf_cache = branch
 
         spa_cfg = None
         spa_ctx = None
@@ -1370,11 +1413,8 @@ def main():
         warmup_steps = n_steps if args.disable_async else min(args.asympipe_warmup, n_steps)
         tail_warmup = max(1, int(args.asympipe_tail_warmup))
         tail_warmup = min(tail_warmup, max(1, n_steps - warmup_steps))
-        if is_first:
-            n_async = max(0, n_steps - warmup_steps - tail_warmup + 1) if tail_warmup > 0 else max(0, n_steps - warmup_steps)
-
         if is_first and args.detect_method == "velocity_cos":
-            min_warmup_for_detect = int(args.detect_step) + 1
+            min_warmup_for_detect = min(n_steps, int(args.detect_step) + 1)
             if warmup_steps < min_warmup_for_detect:
                 warmup_steps = min_warmup_for_detect
                 tail_warmup = min(tail_warmup, max(1, n_steps - warmup_steps))
@@ -1383,8 +1423,11 @@ def main():
         warmup_steps = int(_wm_bc[0].item())
         tail_warmup  = int(_wm_bc[1].item())
 
+        if is_first:
+            print(f"[AsymPipe] warmup={warmup_steps} detect={args.detect_step} "
+                  f"tau={args.cos_thresh} interval={args.asympipe_cold_interval} "
+                  f"spa={args.use_spa} reorder={args.row_reorder} cfg={do_true_cfg}")
         if world_size > 1:
-            _t = time.time()
             _warm = torch.zeros(1, device=device, dtype=torch.uint8)
             for _i in range(world_size - 1):
                 if rank == _i:
@@ -1419,9 +1462,6 @@ def main():
             if is_first and middle_full_steps:
                 pass
 
-        start_time = time.time()
-        warmup_times = []
-        async_times = []
 
         B = latents.shape[0]
         inner_dim = transformer.config.num_attention_heads * transformer.config.attention_head_dim
@@ -1434,7 +1474,7 @@ def main():
         proj_out_channels = _ps * _ps * _oc
 
         def one_sync_forward(lat, embeds, mask, txt_seq_lens_list, ts_step,
-                             txt_seq_len_fixed: int):
+                             txt_seq_len_fixed: int, *, cache: QwenKVCache):
             """Phase-A sync forward across all ranks.
 
             Protocol (world_size > 1):
@@ -1451,6 +1491,7 @@ def main():
               ehs         : [B, txt_seq_len_fixed, inner_dim]             bf16
               noise_pred  : [B, lat.shape[1], out_channels]               bf16
             """
+            bind_branch(cache)
             set_patched_mode(transformer, False, None)
 
             if image_latents is not None:
@@ -1539,6 +1580,9 @@ def main():
             are pre-allocated so there's no per-iteration allocation.
             """
             nonlocal patch_edit_idx_cache, _patch_edit_cache_key
+            bind_branch(cache)
+            # The first async step after middle sync has no cached block outputs.
+            force_refresh = step_i is not None and step_i - 1 in middle_full_steps
             if image_latents is not None:
                 full_input = torch.cat([lat, image_latents], dim=1)
             else:
@@ -1572,7 +1616,7 @@ def main():
             ehs_shape = (B, txt_seq_len_fixed, inner_dim)
             if cold_skip_enabled and step_i is not None:
                 async_step_id = step_i - warmup_steps
-                txt_refresh_this_step = (async_step_id % cold_interval == 0)
+                txt_refresh_this_step = force_refresh or (async_step_id % cold_interval == 0)
             else:
                 txt_refresh_this_step = True
 
@@ -1613,7 +1657,7 @@ def main():
             _disable_subset_comm = bool(int(os.environ.get("QWEN_DISABLE_SUBSET_COMM", "0")))
             if cold_skip_enabled and step_i is not None and edit_mask_global is not None:
                 async_step_id = step_i - warmup_steps
-                step_is_subset_comm = (async_step_id % cold_interval != 0)
+                step_is_subset_comm = not force_refresh and (async_step_id % cold_interval != 0)
             else:
                 step_is_subset_comm = False
             if _disable_subset_comm:
@@ -1685,12 +1729,14 @@ def main():
             if world_size == 1:
                 np_bufs = []
                 for p_idx, p_slice in enumerate(patches):
+                    if spa_ctx is not None:
+                        spa_ctx.patch_key = p_idx
                     set_patched_mode(transformer, True, p_slice)
                     hs_p = hs_full_embedded[:, p_slice, :].contiguous()
                     if cold_skip_enabled and edit_mask_global is not None:
                         edit_idx_in_patch = patch_edit_idx[p_idx]
                         async_step_id = step_i - warmup_steps
-                        is_refresh_step = (async_step_id % cold_interval == 0)
+                        is_refresh_step = force_refresh or (async_step_id % cold_interval == 0)
                     else:
                         edit_idx_in_patch = None
                         is_refresh_step = True
@@ -1756,7 +1802,7 @@ def main():
                     if cold_skip_enabled and edit_mask_global is not None:
                         edit_idx_in_patch = patch_edit_idx[my_patch]
                         async_step_id = step_i - warmup_steps
-                        is_refresh_step = (async_step_id % cold_interval == 0)
+                        is_refresh_step = force_refresh or (async_step_id % cold_interval == 0)
                     else:
                         edit_idx_in_patch = None
                         is_refresh_step = True
@@ -1841,7 +1887,6 @@ def main():
             neg_txt_seq_lens_fixed = None
 
         for step_i in range(n_steps):
-            step_start = time.time()
             t = timesteps[step_i]
 
             txt_seq_lens = txt_seq_lens_fixed
@@ -1853,25 +1898,9 @@ def main():
             if (row_reorder_active and is_warmup_phase
                     and (is_middle_full_sync or is_tail_warmup)
                     and restore_token_order is not None):
-                gen_len = latents_img_seq_len
                 latents = latents[:, restore_token_order, :].contiguous()
-                for l_idx in range(num_layers):
-                    entry = kv_cache.entries[l_idx]
-                    if entry is None:
-                        continue
-                    ik = entry["img_k"]
-                    iv = entry["img_v"]
-                    ik_gen = ik[:, :gen_len][:, restore_token_order]
-                    iv_gen = iv[:, :gen_len][:, restore_token_order]
-                    if ik.shape[1] > gen_len:
-                        ik_cond = ik[:, gen_len:]
-                        iv_cond = iv[:, gen_len:]
-                        entry["img_k"] = torch.cat([ik_gen, ik_cond], dim=1)
-                        entry["img_v"] = torch.cat([iv_gen, iv_cond], dim=1)
-                    else:
-                        entry["img_k"] = ik_gen
-                        entry["img_v"] = iv_gen
-                kv_cache.block_output.clear()
+                for branch in branches:
+                    branch.permute_generated(restore_token_order)
                 if edit_mask_global is not None:
                     edit_mask_global = edit_mask_global[restore_token_order]
                 patch_slices = derive_patch_rows(latents_img_seq_len,
@@ -1888,16 +1917,13 @@ def main():
 
             if is_warmup_phase:
                 noise_pred = one_sync_forward(latents, prompt_embeds, prompt_embeds_mask,
-                                              txt_seq_lens, t, txt_seq_len_cond)
+                                              txt_seq_lens, t, txt_seq_len_cond, cache=kv_cache)
                 if do_true_cfg:
                     neg_txt_seq_lens = neg_txt_seq_lens_fixed
                     neg_noise_pred = one_sync_forward(latents, neg_embeds, neg_embeds_mask,
-                                                       neg_txt_seq_lens, t, txt_seq_len_neg)
+                                                       neg_txt_seq_lens, t, txt_seq_len_neg, cache=neg_cache)
                     if is_first:
-                        comb = neg_noise_pred + args.cfg * (noise_pred - neg_noise_pred)
-                        cond_norm = torch.norm(noise_pred, dim=-1, keepdim=True)
-                        new_norm = torch.norm(comb, dim=-1, keepdim=True)
-                        noise_pred = comb * (cond_norm / new_norm)
+                        noise_pred = combine_cfg(noise_pred, neg_noise_pred, args.cfg)
 
                 if is_first:
                     if (args.detect_method == "velocity_cos"
@@ -1929,8 +1955,8 @@ def main():
                     latents = pipe.scheduler.step(noise_pred, t, latents, return_dict=False)[0].to(dtype)
                 dist.broadcast(latents, src=0)
 
-                if cold_skip_enabled:
-                    kv_cache.block_output.clear()
+                for branch in branches:
+                    branch.invalidate_partials()
 
                 if (args.detect_method == "velocity_cos"
                     and step_i == int(args.detect_step)):
@@ -1964,39 +1990,14 @@ def main():
                             _hi = max(edit_counts_per_patch)
                             _mean = sum(edit_counts_per_patch) / len(edit_counts_per_patch)
 
-                step_time = time.time() - step_start
-                warmup_times.append(step_time)
                 if is_first:
-                    if step_i < warmup_steps:
-                        tag = "warmup"
-                    elif is_middle_full_sync:
-                        tag = "middle-full"
-                    else:
-                        tag = "tail-full"
                     print(f"[step] {step_i + 1}/{n_steps}", flush=True)
 
             else:
                 if (row_reorder_enabled and not row_reorder_active
                     and reorg_token_order is not None):
-                    gen_len = latents_img_seq_len
-
-                    for l_idx in range(num_layers):
-                        entry = kv_cache.entries[l_idx]
-                        if entry is None:
-                            continue
-                        ik = entry["img_k"]
-                        iv = entry["img_v"]
-                        ik_gen = ik[:, :gen_len][:, reorg_token_order]
-                        iv_gen = iv[:, :gen_len][:, reorg_token_order]
-                        if ik.shape[1] > gen_len:
-                            ik_cond = ik[:, gen_len:]
-                            iv_cond = iv[:, gen_len:]
-                            entry["img_k"] = torch.cat([ik_gen, ik_cond], dim=1)
-                            entry["img_v"] = torch.cat([iv_gen, iv_cond], dim=1)
-                        else:
-                            entry["img_k"] = ik_gen
-                            entry["img_v"] = iv_gen
-                    kv_cache.block_output.clear()
+                    for branch in branches:
+                        branch.permute_generated(reorg_token_order)
                     latents = latents[:, reorg_token_order, :].contiguous()
                     if edit_mask_global is not None:
                         edit_mask_global = edit_mask_global[reorg_token_order]
@@ -2017,19 +2018,14 @@ def main():
                     neg_noise_pred = one_async_forward(
                         latents, neg_embeds, neg_embeds_mask,
                         neg_txt_seq_lens, t, txt_seq_len_neg, patch_slices,
-                        cache=kv_cache, step_i=step_i,
+                        cache=neg_cache, step_i=step_i,
                     )
                     if is_first:
-                        comb = neg_noise_pred + args.cfg * (noise_pred - neg_noise_pred)
-                        cond_norm = torch.norm(noise_pred, dim=-1, keepdim=True)
-                        new_norm = torch.norm(comb, dim=-1, keepdim=True)
-                        noise_pred = comb * (cond_norm / new_norm)
+                        noise_pred = combine_cfg(noise_pred, neg_noise_pred, args.cfg)
                 if is_first:
                     latents = pipe.scheduler.step(noise_pred, t, latents, return_dict=False)[0].to(dtype)
                 dist.broadcast(latents, src=0)
 
-                step_time = time.time() - step_start
-                async_times.append(step_time)
                 if is_first:
                     print(f"[step] {step_i + 1}/{n_steps}", flush=True)
 
@@ -2048,20 +2044,10 @@ def main():
             latents = latents / latents_std + latents_mean
             image = pipe.vae.decode(latents, return_dict=False)[0][:, :, 0]
             image = pipe.image_processor.postprocess(image, output_type="pil")[0]
-            if save_output:
-                Path(args.save).parent.mkdir(parents=True, exist_ok=True)
-                image.save(args.save)
-            elapsed = time.time() - start_time
-            avg_warmup = sum(warmup_times) / len(warmup_times) if warmup_times else 0
-            avg_async = sum(async_times) / len(async_times) if async_times else 0
-            print(f"[AsymPipe] Total: {elapsed:.1f}s")
-            if avg_warmup > 0 and avg_async > 0:
-                pass
-
-        dist.barrier()
-        if not save_output:
-            return image if is_first else None
-
+        elapsed = finish_inference(started, device)
+        if is_first:
+            print(f"[AsymPipe] End-to-end: {elapsed:.3f}s")
+        return (image if is_first else None), elapsed
 
     def _manifest_rows(path: str):
         rows = []
@@ -2104,7 +2090,11 @@ def main():
 
         n_timed = 0
         for row in rows:
-            if args.continue_existing and Path(row["save"]).exists():
+            if args.continue_existing:
+                skip = torch.tensor([is_first and Path(row["save"]).exists()],
+                                    device=device, dtype=torch.uint8)
+                dist.broadcast(skip, src=0)
+            if args.continue_existing and skip.item():
                 if is_first:
                     if args.bench_csv:
                         with open(args.bench_csv, 'a', newline='') as f:
@@ -2124,24 +2114,15 @@ def main():
             if is_first:
                 pass
 
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-            dist.barrier()
-
             status = 'ok'
             image_out = None
-            t0 = time.perf_counter()
+            infer_s = 0.0
             try:
-                image_out = _run_current_args(save_output=False)
+                image_out, infer_s = _run_current_args()
             except Exception:
                 status = 'fail'
                 raise
             finally:
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
-                dist.barrier()
-                infer_s = time.perf_counter() - t0
-
                 is_warmup = 1 if n_timed == 0 else 0
 
                 save_s = 0.0
@@ -2164,8 +2145,12 @@ def main():
         if is_first:
             pass
     else:
-        _run_current_args()
+        image, _ = _run_current_args()
+        if is_first:
+            Path(args.save).parent.mkdir(parents=True, exist_ok=True)
+            image.save(args.save)
 
+    dist.barrier()
     dist.destroy_process_group()
 
 

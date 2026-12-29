@@ -105,7 +105,7 @@ def _need_recompute(entry: dict, step_idx: int, interval: int) -> bool:
         return True
     if interval <= 1:
         return True
-    return (step_idx - entry["last_step"]) >= interval
+    return step_idx < entry["last_step"] or (step_idx - entry["last_step"]) >= interval
 
 
 def spa_attention(

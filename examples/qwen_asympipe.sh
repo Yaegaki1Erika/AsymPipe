@@ -41,4 +41,4 @@ echo "PROMPT   = $PROMPT"
 echo "SAVE     = $SAVE_PATH"
 
 torchrun --nproc_per_node="$NUM_GPUS" --master_port="$MASTER_PORT" \
-    scripts/run_asympipe_qwen.py "${ARGS[@]}"
+    scripts/run_asympipe_qwen.py "${ARGS[@]}" "$@"
